@@ -33,11 +33,14 @@ jobs:
         uses: docker/setup-buildx-action@v2
 
       - name: Determine OpenWrt version
+        id: openwrt-version
         uses: ./.github/actions/openwrt-version
         with:
           openwrt-version-override: ${{ inputs.openwrt-version-override }}
 
       - name: Determine target and tags
+        env:
+          OPENWRT_VERSION: ${{ steps.openwrt-version.outputs.openwrt-version }}
         run: |
           target="${{ inputs.openwrt-target || 'x86-generic' }}"
           if [[ "$target" == x86-generic ]]; then
@@ -51,6 +54,8 @@ jobs:
 
       - name: Build and push
         uses: elgohr/Publish-Docker-Github-Action@v5
+        env:
+          OPENWRT_VERSION: ${{ steps.openwrt-version.outputs.openwrt-version }}
         with:
           name: project-chip/matter-openwrt-build
           context: .containers/matter-openwrt-build
