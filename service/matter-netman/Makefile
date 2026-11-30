@@ -32,6 +32,11 @@ PKG_MIRROR_HASH:=fc2d38acc794b4af6deb495590f1183392957337c4c23fcd2a095a379c38c5e
 # Use local source dir for development
 # USE_SOURCE_DIR:=$(HOME)/workspace/connectedhomeip
 
+# Build from an external source tree, e.g. in the netman-ci-rootfs action.
+ifneq ($(MATTER_NETMAN_SOURCE_DIR),)
+USE_SOURCE_DIR:=$(MATTER_NETMAN_SOURCE_DIR)
+endif
+
 PKG_LICENSE:=Apache-2.0
 PKG_LICENSE_FILES:=LICENSE
 

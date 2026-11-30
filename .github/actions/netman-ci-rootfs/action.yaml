@@ -1,0 +1,65 @@
+name: netman ci rootfs
+description: >-
+  Builds matter-netman from a connectedhomeip checkout and installs it into a minimal OpenWrt
+  rootfs, for integration tests that run the app in a chroot. The package's patches/ are not
+  applied when building from a checkout.
+
+inputs:
+  chip-path:
+    description: >-
+      Path of the connectedhomeip checkout to build. It doesn't need its submodules: the action
+      checks out the ones the package builds with. This directory should be outside the matter-openwrt
+      checkout the action is used from, to avoid the OpenWrt build scanning it for packages.
+    required: true
+  openwrt-target:
+    description: >-
+      OpenWrt target (e.g. armsr-armv8), which a matter-openwrt-build image must exist for.
+      The default x86-generic (32-bit x86) runs on GitHub's Linux runners.
+    required: false
+    default: x86-generic
+  openwrt-version:
+    description: OpenWrt version, defaults to the one pinned by the matter-openwrt-build Dockerfile
+    required: false
+    default: ""
+
+outputs:
+  rootfs:
+    description: Absolute path of the rootfs tarball, in RUNNER_TEMP
+    value: ${{ steps.build.outputs.rootfs }}
+
+runs:
+  using: composite
+  steps:
+    - name: Determine the OpenWrt version
+      id: version
+      uses: $/.github/actions/openwrt-version
+      with:
+        openwrt-version-override: ${{ inputs.openwrt-version }}
+
+    - name: Build the rootfs
+      id: build
+      shell: bash
+      env:
+        CHIP_PATH: ${{ inputs.chip-path }}
+        OPENWRT_TARGET: ${{ inputs.openwrt-target }}
+        OPENWRT_VERSION: ${{ steps.version.outputs.openwrt-version }}
+      run: |
+        set -euo pipefail
+        feed=$(realpath "$GITHUB_ACTION_PATH/../../..")
+        chip=$(realpath "$CHIP_PATH")
+        # x86-generic images are tagged with the version only, see build-matter-openwrt-build.yaml
+        tag=$([[ "$OPENWRT_TARGET" == x86-generic ]] && echo "$OPENWRT_VERSION" || echo "$OPENWRT_TARGET-$OPENWRT_VERSION")
+
+        # The build runs as the image's buildbot user (UID 1000), not as the runner user, and
+        # writes to the checkout (submodules, out/openwrt).
+        chmod -R a+rwX "$chip"
+        out=$(mktemp -d "$RUNNER_TEMP/netman-ci-rootfs.XXXXXX")
+        chmod 0777 "$out"
+        docker run --rm --volume "$chip:/chip" --volume "$feed:/feed:ro" --volume "$out:/out" \
+          "ghcr.io/project-chip/matter-openwrt-build:$tag" \
+          /feed/.github/actions/netman-ci-rootfs/netman-ci-rootfs.sh --feed /feed --out /out/rootfs.tar.gz /chip
+
+        rootfs="$RUNNER_TEMP/netman-ci-rootfs.tar.gz"
+        mv "$out/rootfs.tar.gz" "$rootfs"
+        rmdir "$out"
+        echo "rootfs=$rootfs" >>"$GITHUB_OUTPUT"
