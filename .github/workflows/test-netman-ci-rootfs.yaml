@@ -1,0 +1,53 @@
+name: test netman-ci-rootfs action
+
+on:
+  pull_request:
+    paths:
+      - .github/actions/netman-ci-rootfs/**
+      - .github/actions/openwrt-version/**
+      - .github/workflows/test-netman-ci-rootfs.yaml
+  push:
+    paths:
+      - .github/actions/netman-ci-rootfs/**
+      - .github/actions/openwrt-version/**
+      - .github/workflows/test-netman-ci-rootfs.yaml
+  workflow_dispatch:
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      # Place matter-openwrt and connectedhomeip checkouts side-by-side
+      # so the OpenWrt build doesn't scan the Matter SDK tree for packages.
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          path: matter-openwrt
+
+      - name: Determine the Matter SDK (connectedhomeip) commit to use
+        id: chip
+        run: |
+          ref=$(sed -n 's/^PKG_SOURCE_VERSION:=//p' matter-openwrt/service/matter-netman/Makefile)
+          test -n "$ref"
+          echo "ref=$ref" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Checkout connectedhomeip
+        uses: actions/checkout@v6
+        with:
+          repository: project-chip/connectedhomeip
+          ref: ${{ steps.chip.outputs.ref }}
+          path: connectedhomeip
+
+      - name: Build the rootfs
+        id: rootfs
+        uses: ./matter-openwrt/.github/actions/netman-ci-rootfs
+        with:
+          chip-path: connectedhomeip
+
+      - name: Run the app in the rootfs
+        env:
+          ROOTFS: ${{ steps.rootfs.outputs.rootfs }}
+        run: |
+          mkdir "$RUNNER_TEMP/rootfs"
+          sudo tar -xzf "$ROOTFS" -C "$RUNNER_TEMP/rootfs"
+          sudo chroot "$RUNNER_TEMP/rootfs" /usr/sbin/matter-network-manager-app --help
