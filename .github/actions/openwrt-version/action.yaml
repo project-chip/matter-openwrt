@@ -1,5 +1,5 @@
 name: openwrt version
-description: Determines OPENWRT_VERSION from an override input or the Dockerfile
+description: Determines the OpenWrt version from an override input or the matter-openwrt-build Dockerfile
 
 inputs:
   openwrt-version-override:
@@ -7,14 +7,24 @@ inputs:
     required: false
     default: ""
 
+outputs:
+  openwrt-version:
+    description: The OpenWrt version
+    value: ${{ steps.version.outputs.openwrt-version }}
+
 runs:
   using: composite
   steps:
     - name: Determine the OpenWrt version
+      id: version
       shell: bash
+      env:
+        OPENWRT_VERSION_OVERRIDE: ${{ inputs.openwrt-version-override }}
       run: |
-        if [[ -n "${{ inputs.openwrt-version-override }}" ]]; then
-          echo "OPENWRT_VERSION=${{ inputs.openwrt-version-override }}"
+        if [[ -n "$OPENWRT_VERSION_OVERRIDE" ]]; then
+          version="$OPENWRT_VERSION_OVERRIDE"
         else
-          grep '^ARG OPENWRT_VERSION=' .containers/matter-openwrt-build/Dockerfile | cut -c 5-
-        fi | tee -a "$GITHUB_ENV"
+          # Relative to this action rather than the workspace, so that it works for callers in other repositories
+          version=$(sed -n 's/^ARG OPENWRT_VERSION=//p' "$GITHUB_ACTION_PATH/../../../.containers/matter-openwrt-build/Dockerfile")
+        fi
+        echo "openwrt-version=$version" | tee -a "$GITHUB_OUTPUT"

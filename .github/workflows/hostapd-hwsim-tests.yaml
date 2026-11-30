@@ -27,6 +27,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Determine OpenWrt version
+        id: openwrt-version
         uses: ./.github/actions/openwrt-version
         with:
           openwrt-version-override: ${{ inputs.openwrt-version-override }}
@@ -39,7 +40,7 @@ jobs:
       - name: Prepare hostapd source
         uses: addnab/docker-run-action@v3
         with:
-          image: ghcr.io/project-chip/matter-openwrt-build:${{ env.OPENWRT_VERSION }}
+          image: ghcr.io/project-chip/matter-openwrt-build:${{ steps.openwrt-version.outputs.openwrt-version }}
           options: --volume ${{ github.workspace }}:/workspace --volume ${{ runner.temp }}:/out
           shell: bash
           run: |
