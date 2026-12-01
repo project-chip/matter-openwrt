@@ -1,4 +1,4 @@
-From 0b4695a1469866976169a4358f26bc26acf1163d Mon Sep 17 00:00:00 2001
+From 2b593e40158394a44243ae58047dcaf3937cfa4a Mon Sep 17 00:00:00 2001
 From: Karsten Sperling <ksperling@apple.com>
 Date: Thu, 29 Jan 2026 13:01:03 +1300
 Subject: [PATCH] Add basic support for an RGB status LED
@@ -101,7 +101,7 @@ index 2034a2f..6243a32 100644
  /**
   * Function for translating SoftDevice error into OpenThread's one.
 diff --git a/src/src/radio.c b/src/src/radio.c
-index 84e7d2e..c7bbf9c 100644
+index 93eefc2..ca58cb4 100644
 --- a/src/src/radio.c
 +++ b/src/src/radio.c
 @@ -471,6 +471,7 @@ otError otPlatRadioEnable(otInstance *aInstance)
@@ -118,8 +118,8 @@ index 84e7d2e..c7bbf9c 100644
      sDisabled = true;
 +    nrf5SetStatusLed(STATUS_COLOR_RADIO_DISABLED);
  
- exit:
-     return error;
+ #if OPENTHREAD_CONFIG_THREAD_VERSION >= OT_THREAD_VERSION_1_2
+     // Disabling the radio cancels any scheduled or ongoing receive window.
 diff --git a/src/src/status_led.c b/src/src/status_led.c
 new file mode 100644
 index 0000000..9746dda
@@ -271,10 +271,10 @@ index 025bf4e..8c3c36c 100644
  }
  
 diff --git a/src/src/transport/usb-cdc-uart.c b/src/src/transport/usb-cdc-uart.c
-index ee8d230..f34fe65 100644
+index 9f966c6..5f48498 100644
 --- a/src/src/transport/usb-cdc-uart.c
 +++ b/src/src/transport/usb-cdc-uart.c
-@@ -61,6 +61,7 @@
+@@ -66,6 +66,7 @@
  #include "class/cdc/acm/app_usbd_cdc_acm.h"
  
  #if defined(UF2_BOOTLOADER_ENABLED) && UF2_BOOTLOADER_ENABLED
@@ -282,7 +282,7 @@ index ee8d230..f34fe65 100644
  #include <nrf_delay.h>
  #ifdef SOFTDEVICE_PRESENT
  #include <nrf_soc.h>
-@@ -290,6 +291,7 @@ static void checkUf2BootloaderTrigger(void)
+@@ -309,6 +310,7 @@ static void checkUf2BootloaderTrigger(void)
              // gives the host's USB controller time to fully process the disconnect
              // before the bootloader re-asserts the pullup. Without this delay, some
              // xHCI controllers sporadically fail to re-detect the device promptly.
@@ -291,5 +291,5 @@ index ee8d230..f34fe65 100644
              nrf_delay_ms(1000);
  #ifdef SOFTDEVICE_PRESENT
 -- 
-2.50.1 (Apple Git-155)
+2.56.1
 
