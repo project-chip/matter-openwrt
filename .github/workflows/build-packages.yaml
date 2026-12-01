@@ -31,12 +31,13 @@ jobs:
       # buildbot user (1000) that owns the OpenWrt SDK files in /builder doesn't match the UID of
       # the GitHub runner user (1001), causing file system permission issues.
       - name: Build
-        uses: addnab/docker-run-action@4f65fabd2431ebc8d299f8e5a018d79a769ae185 # v3
-        with:
-          image: ghcr.io/project-chip/matter-openwrt-build:${{ steps.openwrt-version.outputs.openwrt-version }}
-          options: --volume ${{ github.workspace }}:/workspace --volume ${{ runner.temp }}/logs:/builder/logs
-          shell: bash
-          run: |
+        run: |
+          docker run --rm --entrypoint bash \
+            --volume "${{ github.workspace }}:/workspace" --volume "${{ runner.temp }}/logs:/builder/logs" \
+            "$IMAGE" -c "$SCRIPT"
+        env:
+          IMAGE: ghcr.io/project-chip/matter-openwrt-build:${{ steps.openwrt-version.outputs.openwrt-version }}
+          SCRIPT: |
             set -eux
             echo "src-link --force matter /workspace" >>feeds.conf
             ./scripts/feeds update matter

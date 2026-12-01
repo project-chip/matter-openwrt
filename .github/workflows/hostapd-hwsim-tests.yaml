@@ -38,12 +38,13 @@ jobs:
       # As in build-packages.yaml, only this step runs in the container, because
       # the buildbot user owning the SDK does not match the runner's user.
       - name: Prepare hostapd source
-        uses: addnab/docker-run-action@4f65fabd2431ebc8d299f8e5a018d79a769ae185 # v3
-        with:
-          image: ghcr.io/project-chip/matter-openwrt-build:${{ steps.openwrt-version.outputs.openwrt-version }}
-          options: --volume ${{ github.workspace }}:/workspace --volume ${{ runner.temp }}:/out
-          shell: bash
-          run: |
+        run: |
+          docker run --rm --entrypoint bash \
+            --volume "${{ github.workspace }}:/workspace" --volume "${{ runner.temp }}:/out" \
+            "$IMAGE" -c "$SCRIPT"
+        env:
+          IMAGE: ghcr.io/project-chip/matter-openwrt-build:${{ steps.openwrt-version.outputs.openwrt-version }}
+          SCRIPT: |
             set -eux; shopt -s nullglob
             echo "src-link --force matter /workspace" >>feeds.conf
             ./scripts/feeds update matter
