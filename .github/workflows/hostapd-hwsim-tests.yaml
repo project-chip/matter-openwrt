@@ -32,13 +32,11 @@ jobs:
         with:
           openwrt-version-override: ${{ inputs.openwrt-version-override }}
 
-      - name: Prepare output directory
-        run: chmod a+w ${{ runner.temp }}
-
       # As in build-packages.yaml, only this step runs in the container, because
       # the buildbot user owning the SDK does not match the runner's user.
       - name: Prepare hostapd source
         run: |
+          chmod a+w ${{ runner.temp }}
           docker run --rm --entrypoint bash \
             --volume "${{ github.workspace }}:/workspace" --volume "${{ runner.temp }}:/out" \
             "$IMAGE" -c "$SCRIPT"

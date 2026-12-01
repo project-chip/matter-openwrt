@@ -22,16 +22,13 @@ jobs:
         with:
           openwrt-version-override: ${{ inputs.openwrt-version-override }}
 
-      - name: Prepare log directory
-        run: |
-          mkdir -p ${{ runner.temp }}/logs
-          chmod 0777 ${{ runner.temp }}/logs
-
       # Run only the build step in the container rather than the whole job, because the UID of the
       # buildbot user (1000) that owns the OpenWrt SDK files in /builder doesn't match the UID of
       # the GitHub runner user (1001), causing file system permission issues.
       - name: Build
         run: |
+          mkdir -p ${{ runner.temp }}/logs
+          chmod 0777 ${{ runner.temp }}/logs
           docker run --rm --entrypoint bash \
             --volume "${{ github.workspace }}:/workspace" --volume "${{ runner.temp }}/logs:/builder/logs" \
             "$IMAGE" -c "$SCRIPT"
