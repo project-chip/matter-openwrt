@@ -9,7 +9,7 @@ Subject: [PATCH] Don't require vendor/model names for --radio-version
 
 --- a/src/agent/realmain.cpp
 +++ b/src/agent/realmain.cpp
-@@ -359,14 +359,14 @@ static int realmain(int argc, char *argv
+@@ -360,14 +360,14 @@ static int realmain(int argc, char *argv
      }
  
  #ifndef OTBR_VENDOR_NAME
