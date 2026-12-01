@@ -1,4 +1,4 @@
-From 6ada9e0aeee8ac20fbb91ea029714c08401d6f7c Mon Sep 17 00:00:00 2001
+From 05ceb1f828ba2224204f70b05e23ca189aa9b5e7 Mon Sep 17 00:00:00 2001
 From: Karsten Sperling <ksperling@apple.com>
 Date: Wed, 28 Jan 2026 16:58:58 +1300
 Subject: [PATCH] Add support for UF2 boot loader with "1200 baud touch" reset.
@@ -42,10 +42,10 @@ index 85226e1..ad68d48 100644
      -DUSE_APP_CONFIG=1
      -Wno-unused-parameter
 diff --git a/src/src/transport/usb-cdc-uart.c b/src/src/transport/usb-cdc-uart.c
-index 5bcb091..ee8d230 100644
+index 4267d44..9f966c6 100644
 --- a/src/src/transport/usb-cdc-uart.c
 +++ b/src/src/transport/usb-cdc-uart.c
-@@ -60,6 +60,15 @@
+@@ -65,6 +65,15 @@
  #include "nrf_drv_power.h"
  #include "class/cdc/acm/app_usbd_cdc_acm.h"
  
@@ -60,8 +60,8 @@ index 5bcb091..ee8d230 100644
 +
  #if (USB_CDC_AS_SERIAL_TRANSPORT == 1)
  
- static void cdcAcmUserEventHandler(app_usbd_class_inst_t const *aInstance, app_usbd_cdc_acm_user_event_t aEvent);
-@@ -209,15 +218,15 @@ static void processConnection(void)
+ OT_TOOL_WEAK void     otNcpHdlcInit(otInstance *aInstance, otNcpHdlcSendCallback aSendCallback);
+@@ -228,15 +237,15 @@ static void processConnection(void)
          }
      }
  
@@ -84,7 +84,7 @@ index 5bcb091..ee8d230 100644
      }
  }
  
-@@ -260,6 +269,41 @@ static void processTransmit(void)
+@@ -279,6 +288,41 @@ static void processTransmit(void)
      }
  }
  
@@ -126,7 +126,7 @@ index 5bcb091..ee8d230 100644
  void nrf5UartInit(void)
  {
      static const app_usbd_config_t usbdConfig = {
-@@ -286,6 +330,21 @@ void nrf5UartInit(void)
+@@ -305,6 +349,21 @@ void nrf5UartInit(void)
      ret = app_usbd_power_events_enable();
      assert(ret == NRF_SUCCESS);
  
@@ -148,7 +148,7 @@ index 5bcb091..ee8d230 100644
      OT_UNUSED_VARIABLE(ret);
  }
  
-@@ -324,6 +383,10 @@ void nrf5UartProcess(void)
+@@ -343,6 +402,10 @@ void nrf5UartProcess(void)
      processConnection();
      processReceive();
      processTransmit();
@@ -172,5 +172,5 @@ index fa99d44..300e825 100644
      -DUSE_APP_CONFIG=1
  )
 -- 
-2.50.1 (Apple Git-155)
+2.56.1
 
