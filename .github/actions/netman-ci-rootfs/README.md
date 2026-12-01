@@ -7,7 +7,7 @@ rootfs tarball that connectedhomeip CI unpacks to run the OpenWrt build of
 `examples/network-manager-app/linux/tests`.
 
 ```yaml
-- uses: actions/checkout@v6
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
   with:
     path: connectedhomeip
 - uses: project-chip/matter-openwrt/.github/actions/netman-ci-rootfs@main
