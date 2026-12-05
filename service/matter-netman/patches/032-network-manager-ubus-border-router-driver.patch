@@ -1,0 +1,644 @@
+From 0631b41b3e9e2f67e6254cc0854077322300bf1f Mon Sep 17 00:00:00 2001
+From: Christian Glombek <c.glombek@cosa.systems>
+Date: Sat, 5 Dec 2026 08:32:57 +0100
+Subject: [PATCH] [network-manager] implement the ubus border router as a
+ ThreadBorderRouterDriver
+
+The ubus delegate ran through the legacy delegate adapter. As a driver it
+needs none of the workarounds that took:
+
+- provision and deprovision are invoked asynchronously and complete the
+  cluster's operation when otbr answers. The cluster cancels a completion
+  it no longer waits for, so there are no sequence numbers to check.
+- ClearActiveDataset is sent once otbr is there and has answered a
+  provision in flight, instead of failing while otbr is away.
+- Until otbr has stated its datasets, and again once it has gone,
+  GetDataset fails instead of reporting no dataset, and SetActiveDataset
+  answers BUSY.
+- Requests in flight when otbr goes away are failed.
+- A changed Border Agent ID is reported, not only the first one.
+
+otbr answers provision once the join is under way rather than once
+attached, which keeps the command response inside the controller's
+interaction timeout.
+
+Assisted-by: LLM
+---
+ .../linux/ThreadBROpenThreadUbus.cpp          | 400 ++++++++++++++----
+ .../linux/ThreadBROpenThreadUbus.h            |  74 +++-
+ examples/network-manager-app/linux/main.cpp   |   9 +-
+ 3 files changed, 369 insertions(+), 114 deletions(-)
+
+--- a/examples/network-manager-app/linux/ThreadBROpenThreadUbus.cpp
++++ b/examples/network-manager-app/linux/ThreadBROpenThreadUbus.cpp
+@@ -1,5 +1,5 @@
+ /*
+- *    Copyright (c) 2024-2025 Project CHIP Authors
++ *    Copyright (c) 2025 Project CHIP Authors
+  *    All rights reserved.
+  *
+  *    Licensed under the Apache License, Version 2.0 (the "License");
+@@ -19,153 +19,377 @@
+ 
+ #include "UboxUtils.h"
+ 
+-#include <clusters/ThreadBorderRouterManagement/Attributes.h>
+ #include <lib/support/CodeUtils.h>
+ #include <lib/support/Span.h>
+-#include <lib/support/ThreadOperationalDataset.h>
++#include <lib/support/logging/CHIPLogging.h>
+ #include <platform/CHIPDeviceLayer.h>
+ 
+ #include <libubus.h>
+-#include <optional>
++
++#include <cstring>
++#include <memory>
++#include <utility>
+ 
+ using namespace chip::ubus;
+-using namespace chip::app::Clusters::ThreadBorderRouterManagement::Attributes;
+ 
+ namespace chip {
+ 
+-static constexpr int kInvokeTimeout = 2000;
++namespace {
++
++// otError values in otbr's replies (openthread/error.h).
++constexpr uint16_t kOtErrorNone         = 0;
++constexpr uint16_t kOtErrorBusy         = 5;
++constexpr uint16_t kOtErrorParse        = 6;
++constexpr uint16_t kOtErrorInvalidArgs  = 7;
++constexpr uint16_t kOtErrorInvalidState = 13;
++constexpr uint16_t kOtErrorAlready      = 24;
++
++constexpr auto kDeprovisionRetryDelay = System::Clock::Seconds16(1);
+ 
+-CHIP_ERROR OpenThreadUbusBorderRouterDelegate::Init(AttributeChangeCallback * attributeChangeCallback)
++using ErrorField = BlobMsgField<uint16_t, CHIP_CTST("Error")>;
++
++// INVALID_ARGUMENT, INCORRECT_STATE and BUSY tell the cluster that nothing changed.
++CHIP_ERROR DriverError(int status, uint16_t otError)
+ {
+-    mAttributeChangeCallback = attributeChangeCallback;
++    VerifyOrReturnError(status == UBUS_STATUS_OK, CHIP_ERROR_INTERNAL);
++    switch (otError)
++    {
++    case kOtErrorNone:
++        return CHIP_NO_ERROR;
++    case kOtErrorParse:
++    case kOtErrorInvalidArgs:
++        return CHIP_ERROR_INVALID_ARGUMENT;
++    case kOtErrorInvalidState:
++    case kOtErrorAlready:
++        return CHIP_ERROR_INCORRECT_STATE;
++    case kOtErrorBusy:
++        return CHIP_ERROR_BUSY;
++    default:
++        return CHIP_ERROR_INTERNAL;
++    }
++}
+ 
+-    // The cluster uses Init() for two opposite things: Startup() passes the
+-    // callback, and Shutdown() passes nullptr to detach it. The second runs on
+-    // the way down, by which point ApplicationShutdown() has already stopped
+-    // the ubus manager -- and registering a watch on a stopped manager is a
+-    // VerifyOrDie. Detaching is not a fresh initialisation, so stop here.
+-    VerifyOrReturnValue(attributeChangeCallback != nullptr, CHIP_NO_ERROR);
+-
+-    mOtbr.SetResolvedCallback([](UbusWatch & watch, void * appState) {
+-        auto * self = static_cast<decltype(this)>(appState);
+-        ubus_invoke(
+-            &self->mUbusManager.Context(), watch.ObjectID(), "status", nullptr,
+-            ([](ubus_request * req, int type, blob_attr * msg) { static_cast<decltype(this)>(req->priv)->OnDataReceived(msg); }),
+-            self, kInvokeTimeout);
+-    });
+-    mOtbr.SetNotificationCallback([](UbusWatch & watch, void * appState, ubus_request_data * req, const char * notification,
+-                                     blob_attr * msg) { static_cast<decltype(this)>(appState)->OnDataReceived(msg); });
+-    mUbusManager.Register(mOtbr);
++// Takes a dataset as otbr reports it, where an empty one means none. False if it is invalid.
++bool TakeDataset(Thread::OperationalDataset & target, ByteSpan tlvs)
++{
++    Thread::OperationalDatasetView dataset;
++    if (tlvs.empty())
++    {
++        target.Clear();
++        return true;
++    }
++    if (dataset.Init(tlvs) != CHIP_NO_ERROR)
++    {
++        ChipLogError(AppServer, "Ignoring an invalid dataset from otbr");
++        return false;
++    }
++    target = dataset;
++    return true;
++}
+ 
+-    return CHIP_NO_ERROR;
++// Holds the completion of an operation in flight; cancelling it clears the slot.
++void Register(Callback::Cancelable *& slot, Callback::Cancelable * cancelable)
++{
++    slot                  = cancelable;
++    cancelable->mContextA = &slot;
++    cancelable->mCancel   = [](Callback::Cancelable * c) { *static_cast<Callback::Cancelable **>(c->mContextA) = nullptr; };
+ }
+ 
+-void OpenThreadUbusBorderRouterDelegate::GetBorderRouterName(MutableCharSpan & borderRouterName)
++void Complete(Callback::Cancelable *& slot, CHIP_ERROR error)
+ {
+-    CopyCharSpanToMutableCharSpanWithTruncation("OpenThread BorderRouter"_span, borderRouterName);
++    Callback::Cancelable * cancelable = std::exchange(slot, nullptr);
++    VerifyOrReturn(cancelable != nullptr);
++    cancelable->mCancel = nullptr;
++    cancelable->Invalidate();
++    DeviceLayer::ThreadBorderRouterDriver::CompletionCallback::FromCancelable(cancelable)->Invoke(error);
+ }
+ 
+-CHIP_ERROR OpenThreadUbusBorderRouterDelegate::GetBorderAgentId(MutableByteSpan & borderAgentId)
++} // namespace
++
++struct OpenThreadUbusBorderRouterDriver::Request
+ {
+-    return CopySpanToMutableSpan(mBorderAgentIDValid ? ByteSpan(mBorderAgentID) : ByteSpan(), borderAgentId);
++    ubus_request req                          = {};
++    OpenThreadUbusBorderRouterDriver * driver = nullptr;
++    Request ** slot                           = nullptr;
++    RequestDone done                          = nullptr;
++    ReplyHandler reply                        = nullptr;
++    uint16_t otError                          = kOtErrorNone;
++};
++
++void OpenThreadUbusBorderRouterDriver::Init()
++{
++    mOtbr.SetResolvedCallback(
++        [](UbusWatch & watch, void * self) { static_cast<OpenThreadUbusBorderRouterDriver *>(self)->OnOtbrResolved(); });
++    mOtbr.SetLostCallback(
++        [](UbusWatch & watch, void * self) { static_cast<OpenThreadUbusBorderRouterDriver *>(self)->OnOtbrLost(); });
++    mOtbr.SetNotificationCallback([](UbusWatch & watch, void * self, ubus_request_data * req, const char * notification,
++                                     blob_attr * msg) { static_cast<OpenThreadUbusBorderRouterDriver *>(self)->OnData(msg); });
++    mUbusManager.Register(mOtbr);
+ }
+ 
+-uint16_t OpenThreadUbusBorderRouterDelegate::GetThreadVersion()
++void OpenThreadUbusBorderRouterDriver::OnStartup(Listener & listener)
+ {
+-    return /* Thread 1.4.0 */ 5;
++    mListener = &listener;
++    mListener->OnBorderRouterNameChanged("OpenThread BorderRouter"_span);
++    if (mBorderAgentIdValid)
++    {
++        mListener->OnBorderAgentIdChanged(BorderAgentId(mBorderAgentId));
++    }
++    mListener->OnInterfaceEnabledChanged(!mActiveDataset.IsEmpty());
+ }
+ 
+-bool OpenThreadUbusBorderRouterDelegate::GetInterfaceEnabled()
++void OpenThreadUbusBorderRouterDriver::OnShutdown(Listener & listener)
+ {
+-    return !mActiveDataset.IsEmpty();
++    mListener = nullptr;
+ }
+ 
+-CHIP_ERROR OpenThreadUbusBorderRouterDelegate::GetDataset(Thread::OperationalDataset & dataset, DatasetType type)
++CHIP_ERROR OpenThreadUbusBorderRouterDriver::GetDataset(Thread::OperationalDataset & dataset, DatasetType type)
+ {
+-    VerifyOrReturnError(type == DatasetType::kActive, CHIP_ERROR_INVALID_ARGUMENT);
+-    VerifyOrReturnError(!mActiveDataset.IsEmpty(), CHIP_ERROR_NOT_FOUND);
++    if (!mDatasetsKnown)
++    {
++        // OnData() reports the datasets once otbr has stated them.
++        RequestStatus();
++        return CHIP_ERROR_NOT_CONNECTED;
++    }
++    VerifyOrReturnError(type == DatasetType::kActive && !mActiveDataset.IsEmpty(), CHIP_ERROR_NOT_FOUND);
+     dataset = mActiveDataset;
+     return CHIP_NO_ERROR;
+ }
+ 
+-using ErrorField = BlobMsgField<uint16_t, CHIP_CTST("Error")>;
++CHIP_ERROR OpenThreadUbusBorderRouterDriver::SetActiveDataset(Thread::OperationalDatasetView dataset,
++                                                              CompletionCallback::Owned onComplete)
++{
++    // BUSY and INCORRECT_STATE: nothing has reached otbr, so the cluster has nothing to revert.
++    VerifyOrReturnError(mDatasetsKnown, CHIP_ERROR_BUSY);
++    VerifyOrReturnError(mActiveDataset.IsEmpty(), CHIP_ERROR_INCORRECT_STATE);
++    VerifyOrReturnError(mProvision == nullptr && mDeprovision == nullptr && !mDeprovisionWanted, CHIP_ERROR_BUSY);
++    CHIP_ERROR err = Invoke("provision", dataset.AsByteSpan(), mProvision, &OpenThreadUbusBorderRouterDriver::OnProvisionDone);
++    VerifyOrReturnError(err == CHIP_NO_ERROR, CHIP_ERROR_BUSY);
++    mProvisioningDataset = dataset;
++    Register(mActivation, onComplete.Take());
++    return CHIP_NO_ERROR;
++}
++
++void OpenThreadUbusBorderRouterDriver::OnProvisionDone(int status, uint16_t otError)
++{
++    CHIP_ERROR err = DriverError(status, otError);
++    if (err == CHIP_NO_ERROR)
++    {
++        // otbr answers once the dataset is committed and the join is under way, not
++        // once attached: an attach can overrun the controller's interaction timeout.
++        // The active_dataset_changed notification may still be on its way.
++        mActiveDataset = mProvisioningDataset;
++        if (mListener != nullptr)
++        {
++            mListener->OnInterfaceEnabledChanged(true);
++            mListener->OnDatasetChanged(DatasetType::kActive);
++        }
++    }
++    else
++    {
++        ChipLogError(AppServer, "otbr provision failed: %s, otError %u", ubus_strerror(status), otError);
++    }
++    mProvisioningDataset.Clear();
++
++    SubmitDeprovision(); // one that had to wait for this provision
++    Complete(mActivation, err);
++}
+ 
+-void OpenThreadUbusBorderRouterDelegate::SetActiveDataset(const Thread::OperationalDataset & activeDataset, uint32_t sequenceNum,
+-                                                          ActivateDatasetCallback * callback)
++CHIP_ERROR OpenThreadUbusBorderRouterDriver::ClearActiveDataset(CompletionCallback::Owned onComplete)
+ {
+-    CHIP_ERROR err = CHIP_ERROR_INTERNAL;
+-    VerifyOrExit(activeDataset.IsCommissioned(), err = CHIP_ERROR_INVALID_ARGUMENT);
+-    VerifyOrExit(mActiveDataset.IsEmpty(), err = CHIP_ERROR_INCORRECT_STATE);
+-    VerifyOrExit(mActivateDatasetCallback == nullptr, err = CHIP_ERROR_BUSY);
+-    VerifyOrExit(mOtbr.Resolved() && mBorderAgentIDValid, err = CHIP_ERROR_NOT_CONNECTED);
++    VerifyOrReturnError(mClear == nullptr, CHIP_ERROR_BUSY);
++    Register(mClear, onComplete.Take());
++    // A deprovision in flight already does the job. Otherwise one is sent as soon as
++    // otbr is there and has answered a provision in flight, which it would race.
++    mDeprovisionWanted = (mDeprovision == nullptr);
++    SubmitDeprovision();
++    return CHIP_NO_ERROR;
++}
+ 
++void OpenThreadUbusBorderRouterDriver::SubmitDeprovision()
++{
++    VerifyOrReturn(mDeprovisionWanted && mProvision == nullptr && mDeprovision == nullptr && mOtbr.Resolved());
++    if (Invoke("deprovision", ByteSpan(), mDeprovision, &OpenThreadUbusBorderRouterDriver::OnDeprovisionDone) == CHIP_NO_ERROR)
+     {
+-        BlobMsgBuf buf;
+-        buf.Add("dataset", activeDataset.AsByteSpan());
+-        ChipLogDetail(AppServer, "SetActiveDataset invoking on %d", mOtbr.ObjectID());
+-        VerifyOrExit(!ubus_invoke(&mUbusManager.Context(), mOtbr.ObjectID(), "provision", buf.head,
+-                                  ([](ubus_request * req, int type, blob_attr * msg) {
+-                                      ErrorField otError;
+-                                      VerifyOrReturn(BlobMsgParse(msg, otError) && otError.value_or(0) == 0);
+-                                      *static_cast<decltype(err) *>(req->priv) = CHIP_NO_ERROR;
+-                                  }),
+-                                  &err, kInvokeTimeout),
+-                     err = CHIP_ERROR_INTERNAL);
++        mDeprovisionWanted = false;
++        return;
+     }
++    LogErrorOnFailure(DeviceLayer::SystemLayer().StartTimer(kDeprovisionRetryDelay, RetryDeprovision, this));
++}
+ 
+-    mActiveDataset           = activeDataset;
+-    mActivateDatasetCallback = callback;
+-    mActivateDatasetSequence = sequenceNum;
+-    return;
++void OpenThreadUbusBorderRouterDriver::RetryDeprovision(System::Layer * layer, void * self)
++{
++    static_cast<OpenThreadUbusBorderRouterDriver *>(self)->SubmitDeprovision();
++}
+ 
+-exit:
+-    callback->OnActivateDatasetComplete(sequenceNum, err);
++void OpenThreadUbusBorderRouterDriver::OnDeprovisionDone(int status, uint16_t otError)
++{
++    if (status == UBUS_STATUS_CONNECTION_FAILED)
++    {
++        // otbr went away: send it again once otbr is back.
++        mDeprovisionWanted = true;
++        return;
++    }
++    if (status == UBUS_STATUS_OK && otError == kOtErrorBusy)
++    {
++        // otbr is stopping Thread, which is no reason to give up.
++        mDeprovisionWanted = true;
++        LogErrorOnFailure(DeviceLayer::SystemLayer().StartTimer(kDeprovisionRetryDelay, RetryDeprovision, this));
++        return;
++    }
++
++    CHIP_ERROR err = CHIP_NO_ERROR;
++    if (status == UBUS_STATUS_OK && otError == kOtErrorNone)
++    {
++        mActiveDataset.Clear();
++        if (mListener != nullptr)
++        {
++            mListener->OnInterfaceEnabledChanged(false);
++            mListener->OnDatasetChanged(DatasetType::kActive);
++        }
++    }
++    else
++    {
++        ChipLogError(AppServer, "otbr deprovision failed: %s, otError %u", ubus_strerror(status), otError);
++        err = CHIP_ERROR_INTERNAL;
++        RequestStatus(); // otbr kept state that the cache may no longer show
++    }
++    Complete(mClear, err);
+ }
+ 
+-void OpenThreadUbusBorderRouterDelegate::ReportAttributeChanged(AttributeId attributeId)
++void OpenThreadUbusBorderRouterDriver::RequestStatus()
+ {
+-    VerifyOrReturn(mAttributeChangeCallback != nullptr);
+-    mAttributeChangeCallback->ReportAttributeChanged(attributeId);
++    VerifyOrReturn(mOtbr.Resolved() && mStatus == nullptr);
++    LogErrorOnFailure(Invoke("status", ByteSpan(), mStatus, &OpenThreadUbusBorderRouterDriver::OnStatusDone,
++                             &OpenThreadUbusBorderRouterDriver::OnData));
+ }
+ 
+-void OpenThreadUbusBorderRouterDelegate::OnDataReceived(blob_attr * msg)
++void OpenThreadUbusBorderRouterDriver::OnStatusDone(int status, uint16_t otError)
+ {
+-    BlobMsgField<ByteSpan, CHIP_CTST("BorderAgentId")> borderAgentID;
+-    BlobMsgField<ByteSpan, CHIP_CTST("ActiveDataset")> activeDataset;
+-    BlobMsgField<bool, CHIP_CTST("Attached")> attached;
+-    BlobMsgParse(msg, borderAgentID, attached, activeDataset);
++    if (status != UBUS_STATUS_OK)
++    {
++        ChipLogError(AppServer, "otbr status failed: %s", ubus_strerror(status));
++    }
++}
++
++void OpenThreadUbusBorderRouterDriver::OnOtbrResolved()
++{
++    RequestStatus();
++    SubmitDeprovision(); // one that waited for otbr
++}
+ 
+-    if (!mBorderAgentIDValid && borderAgentID.has_value() && borderAgentID->size() == sizeof(mBorderAgentID))
++void OpenThreadUbusBorderRouterDriver::OnOtbrLost()
++{
++    // Nothing read from otbr can be confirmed without it: the datasets are
++    // unknown until it is back, rather than reported as current.
++    const bool wasKnown = std::exchange(mDatasetsKnown, false);
++    mActiveDataset.Clear();
++    if (mListener != nullptr)
+     {
+-        ChipLogProgress(AppServer, "Received OTBR BorderAgentId");
+-        memcpy(mBorderAgentID, borderAgentID->data(), sizeof(mBorderAgentID));
+-        mBorderAgentIDValid = true;
+-        ReportAttributeChanged(BorderAgentID::Id);
++        mListener->OnInterfaceEnabledChanged(false);
++        if (wasKnown)
++        {
++            mListener->OnDatasetChanged(DatasetType::kActive);
++            mListener->OnDatasetChanged(DatasetType::kPending);
++        }
+     }
+ 
+-    if (activeDataset.has_value())
++    // Requests in flight will not be answered.
++    for (Request * request : { mStatus, mProvision, mDeprovision })
+     {
+-        Thread::OperationalDatasetView dataset;
+-        if (dataset.Init(activeDataset.value()) == CHIP_NO_ERROR)
++        if (request != nullptr)
+         {
+-            ChipLogProgress(AppServer, "Received OTBR ActiveDataset (size = %lu)",
+-                            static_cast<unsigned long>(activeDataset->size()));
+-            mActiveDataset = dataset;
+-            ReportAttributeChanged(ActiveDatasetTimestamp::Id);
+-            ReportAttributeChanged(InterfaceEnabled::Id);
++            Abort(request);
+         }
+     }
++}
++
++void OpenThreadUbusBorderRouterDriver::OnData(blob_attr * msg)
++{
++    BlobMsgField<ByteSpan, CHIP_CTST("BorderAgentId")> borderAgentId;
++    BlobMsgField<ByteSpan, CHIP_CTST("ActiveDataset")> activeDataset;
++    BlobMsgParse(msg, borderAgentId, activeDataset);
+ 
+-    if (attached.has_value())
++    if (borderAgentId.has_value() && borderAgentId->size() == sizeof(mBorderAgentId))
+     {
+-        ChipLogProgress(AppServer, "Received OTBR Attached = %d", attached.value());
+-        if (attached.value() && mActivateDatasetCallback)
++        const bool changed = !mBorderAgentIdValid || memcmp(mBorderAgentId, borderAgentId->data(), sizeof(mBorderAgentId)) != 0;
++        memcpy(mBorderAgentId, borderAgentId->data(), sizeof(mBorderAgentId));
++        mBorderAgentIdValid = true;
++        if (changed && mListener != nullptr)
+         {
+-            auto * callback          = mActivateDatasetCallback;
+-            mActivateDatasetCallback = nullptr;
+-            callback->OnActivateDatasetComplete(mActivateDatasetSequence, CHIP_NO_ERROR);
++            mListener->OnBorderAgentIdChanged(BorderAgentId(mBorderAgentId));
+         }
+     }
++
++    const bool activeTaken = activeDataset.has_value() && TakeDataset(mActiveDataset, activeDataset.value());
++    const bool becameKnown = activeTaken && !std::exchange(mDatasetsKnown, true);
++
++    VerifyOrReturn(mListener != nullptr);
++    if (activeTaken)
++    {
++        mListener->OnInterfaceEnabledChanged(!mActiveDataset.IsEmpty());
++        mListener->OnDatasetChanged(DatasetType::kActive);
++    }
++    if (becameKnown)
++    {
++        mListener->OnDatasetChanged(DatasetType::kPending);
++    }
++}
++
++CHIP_ERROR OpenThreadUbusBorderRouterDriver::Invoke(const char * method, ByteSpan dataset, Request *& slot, RequestDone done,
++                                                    ReplyHandler reply)
++{
++    VerifyOrReturnError(mOtbr.Resolved(), CHIP_ERROR_NOT_CONNECTED);
++    VerifyOrReturnError(slot == nullptr, CHIP_ERROR_BUSY);
++
++    BlobMsgBuf buf;
++    if (!dataset.empty())
++    {
++        VerifyOrReturnError(buf.Add("dataset", dataset), CHIP_ERROR_NO_MEMORY);
++    }
++
++    // Asynchronous, so that the event loop is not blocked: otbr answers provision
++    // and deprovision only once it has acted on them.
++    auto request = std::make_unique<Request>();
++    int status =
++        ubus_invoke_async(&mUbusManager.Context(), mOtbr.ObjectID(), method, dataset.empty() ? nullptr : buf.head, &request->req);
++    if (status != UBUS_STATUS_OK)
++    {
++        ChipLogError(AppServer, "otbr %s: %s", method, ubus_strerror(status));
++        return CHIP_ERROR_INTERNAL;
++    }
++
++    request->driver      = this;
++    request->slot        = &slot;
++    request->done        = done;
++    request->reply       = reply;
++    request->req.priv    = request.get();
++    request->req.data_cb = [](ubus_request * req, int type, blob_attr * msg) {
++        auto * self = static_cast<Request *>(req->priv);
++        ErrorField otError;
++        if (BlobMsgParse(msg, otError))
++        {
++            self->otError = otError.value_or(kOtErrorNone);
++        }
++        if (self->reply != nullptr)
++        {
++            (self->driver->*self->reply)(msg);
++        }
++    };
++    request->req.complete_cb = [](ubus_request * req, int ret) {
++        std::unique_ptr<Request> self(static_cast<Request *>(req->priv));
++        *self->slot = nullptr;
++        (self->driver->*self->done)(ret, self->otError);
++    };
++    ubus_complete_request_async(&mUbusManager.Context(), &request->req);
++    slot = request.release();
++    return CHIP_NO_ERROR;
++}
++
++void OpenThreadUbusBorderRouterDriver::Abort(Request * request)
++{
++    ubus_abort_request(&mUbusManager.Context(), &request->req);
++    request->req.complete_cb(&request->req, UBUS_STATUS_CONNECTION_FAILED);
+ }
+ 
+ } // namespace chip
+--- a/examples/network-manager-app/linux/ThreadBROpenThreadUbus.h
++++ b/examples/network-manager-app/linux/ThreadBROpenThreadUbus.h
+@@ -18,47 +18,77 @@
+ #pragma once
+ 
+ #include "UbusManager.h"
+-#include <app/clusters/thread-border-router-management-server/thread-br-delegate.h>
++
++#include <lib/support/ThreadOperationalDataset.h>
++#include <platform/ThreadBorderRouterDriver.h>
++#include <system/SystemLayer.h>
+ 
+ struct blob_attr;
+ 
+ namespace chip {
+ 
+-class OpenThreadUbusBorderRouterDelegate final : public app::Clusters::ThreadBorderRouterManagement::Delegate
++// Drives the otbr-agent of OpenWrt's openthread-br package over ubus.
++class OpenThreadUbusBorderRouterDriver final : public DeviceLayer::ThreadBorderRouterDriver
+ {
+ public:
+-    OpenThreadUbusBorderRouterDelegate(ubus::UbusManager & ubusManager) : mUbusManager(ubusManager) {}
++    OpenThreadUbusBorderRouterDriver(ubus::UbusManager & ubusManager) : mUbusManager(ubusManager) {}
+ 
+-    CHIP_ERROR Init(AttributeChangeCallback * attributeChangeCallback) override;
++    // Starts tracking otbr. Requires an initialized UbusManager.
++    void Init();
+ 
+-    void GetBorderRouterName(MutableCharSpan & borderRouterName) override;
+-    CHIP_ERROR GetBorderAgentId(MutableByteSpan & borderAgentId) override;
+-    uint16_t GetThreadVersion() override;
+-    bool GetInterfaceEnabled() override;
+-    CHIP_ERROR GetDataset(Thread::OperationalDataset & dataset, DatasetType type) override;
+-    void SetActiveDataset(const Thread::OperationalDataset & activeDataset, uint32_t sequenceNum,
+-                          ActivateDatasetCallback * callback) override;
++    void OnStartup(Listener & listener) override;
++    void OnShutdown(Listener & listener) override;
+ 
+-    bool GetPanChangeSupported() override { return false; }
+-    CHIP_ERROR CommitActiveDataset() override { return CHIP_NO_ERROR; }
+-    CHIP_ERROR RevertActiveDataset() override { return CHIP_ERROR_NOT_IMPLEMENTED; }
+-    CHIP_ERROR SetPendingDataset(const chip::Thread::OperationalDataset &) override { return CHIP_ERROR_NOT_IMPLEMENTED; }
++    uint16_t GetThreadVersion() override { return /* Thread 1.4.0 */ 5; }
++    CHIP_ERROR GetDataset(Thread::OperationalDataset & dataset, DatasetType type) override;
++    CHIP_ERROR SetActiveDataset(Thread::OperationalDatasetView dataset, CompletionCallback::Owned onComplete) override;
++    CHIP_ERROR ClearActiveDataset(CompletionCallback::Owned onComplete) override;
+ 
+ private:
+-    void OnDataReceived(blob_attr * msg);
+-    void ReportAttributeChanged(AttributeId attributeId);
+-
+-    AttributeChangeCallback * mAttributeChangeCallback = nullptr;
++    struct Request;
++    using RequestDone  = void (OpenThreadUbusBorderRouterDriver::*)(int status, uint16_t otError);
++    using ReplyHandler = void (OpenThreadUbusBorderRouterDriver::*)(blob_attr * msg);
++
++    CHIP_ERROR Invoke(const char * method, ByteSpan dataset, Request *& slot, RequestDone done, ReplyHandler reply = nullptr);
++    void Abort(Request * request);
++
++    void OnOtbrResolved();
++    void OnOtbrLost();
++    void OnData(blob_attr * msg);
++
++    void RequestStatus();
++    void OnStatusDone(int status, uint16_t otError);
++    void OnProvisionDone(int status, uint16_t otError);
++    void SubmitDeprovision();
++    void OnDeprovisionDone(int status, uint16_t otError);
++    static void RetryDeprovision(System::Layer * layer, void * self);
+ 
+     ubus::UbusManager & mUbusManager;
+     ubus::UbusWatch mOtbr{ "otbr", this };
++    Listener * mListener = nullptr;
+ 
+-    bool mBorderAgentIDValid = false;
+-    uint8_t mBorderAgentID[app::Clusters::ThreadBorderRouterManagement::kBorderAgentIdLength];
++    bool mBorderAgentIdValid = false;
++    uint8_t mBorderAgentId[kBorderAgentIdLength];
+ 
++    // Whether otbr has stated the active dataset since it appeared. Until then
++    // GetDataset() fails rather than report a missing dataset.
++    bool mDatasetsKnown = false;
+     Thread::OperationalDataset mActiveDataset;
+-    ActivateDatasetCallback * mActivateDatasetCallback = nullptr;
+-    uint32_t mActivateDatasetSequence;
++
++    // otbr invocations in flight; at most one of each.
++    Request * mStatus      = nullptr;
++    Request * mProvision   = nullptr;
++    Request * mDeprovision = nullptr;
++
++    // Completions of the cluster's operations in flight.
++    Callback::Cancelable * mActivation = nullptr;
++    Callback::Cancelable * mClear      = nullptr;
++
++    // The dataset of the provision in flight.
++    Thread::OperationalDataset mProvisioningDataset;
++    // A deprovision still to be sent: otbr is away, busy, or a provision it
++    // has to follow is in flight.
++    bool mDeprovisionWanted = false;
+ };
+ 
+ } // namespace chip
+--- a/examples/network-manager-app/linux/main.cpp
++++ b/examples/network-manager-app/linux/main.cpp
+@@ -46,6 +46,7 @@ using namespace chip::app::Clusters;
+ 
+ #if MATTER_ENABLE_UBUS
+ ubus::UbusManager gUbusManager{};
++OpenThreadUbusBorderRouterDriver gThreadBorderRouterDriver{ gUbusManager };
+ #endif
+ 
+ std::optional<DefaultThreadNetworkDirectoryServer> gThreadNetworkDirectoryServer;
+@@ -67,13 +68,12 @@ void emberAfThreadBorderRouterManagement
+ {
+     VerifyOrDie(!gThreadBorderRouterManagementServer);
+ #if MATTER_ENABLE_UBUS
+-    static OpenThreadUbusBorderRouterDelegate delegate{ gUbusManager };
++    gThreadBorderRouterManagementServer.emplace(endpoint, gThreadBorderRouterDriver, Server::GetInstance().GetFailSafeContext());
+ #else
+     static FakeBorderRouterDelegate delegate{};
++    gThreadBorderRouterManagementServer.emplace(endpoint, &delegate, Server::GetInstance().GetFailSafeContext());
+ #endif
+-    TEMPORARY_RETURN_IGNORED gThreadBorderRouterManagementServer
+-        .emplace(endpoint, &delegate, Server::GetInstance().GetFailSafeContext())
+-        .Init();
++    TEMPORARY_RETURN_IGNORED gThreadBorderRouterManagementServer->Init();
+ }
+ 
+ // AuthenticatorDriver for standalone testing. There is no real PDC authenticator, so the driver
+@@ -152,6 +152,7 @@ static void ApplicationEarlyInit()
+ {
+ #if MATTER_ENABLE_UBUS
+     SuccessOrDie(gUbusManager.Init());
++    gThreadBorderRouterDriver.Init();
+ #endif
+ }
+ 
