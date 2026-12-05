@@ -15,7 +15,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=matter-netman
-PKG_RELEASE:=3
+PKG_RELEASE:=1
 PKG_SOURCE_URL:=https://github.com/project-chip/connectedhomeip.git
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_SUBMODULES:=\
@@ -25,9 +25,9 @@ PKG_SOURCE_SUBMODULES:=\
   third_party/nlio/repo
 
 # Hash can be regenerated with make package/matter-netman/check FIXUP=1
-PKG_SOURCE_DATE:=2026-09-08
-PKG_SOURCE_VERSION:=c18068ff2e73e53658b2242d5f2b9f606b652aef
-PKG_MIRROR_HASH:=fc2d38acc794b4af6deb495590f1183392957337c4c23fcd2a095a379c38c5ef
+PKG_SOURCE_DATE:=2026-12-05
+PKG_SOURCE_VERSION:=68b4583b5e84afa777b49d13213d99c8b55d9395
+PKG_MIRROR_HASH:=6dbdd2bb2f840f443e6fcf3b3f7d2371fb6deb7c97c6f56acd0e2bf1d1922ac4
 
 # Use local source dir for development
 # USE_SOURCE_DIR:=$(HOME)/workspace/connectedhomeip
