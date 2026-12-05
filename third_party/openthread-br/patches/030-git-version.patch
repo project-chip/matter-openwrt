@@ -11,7 +11,7 @@ working copy, but where the git commit metadata is available externally.
 
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -70,11 +70,13 @@ endif()
+@@ -89,11 +89,13 @@ endif()
  message(STATUS "OTBR package name: ${OTBR_NAME}")
  
  if(NOT OTBR_VERSION)

@@ -27,7 +27,7 @@ allows the settings file to remain stable when replacing the RCP dongle.
      target_compile_definitions(otbr-config INTERFACE OTBR_ENABLE_POWER_CALIBRATION=1)
 --- a/src/host/rcp_host.cpp
 +++ b/src/host/rcp_host.cpp
-@@ -153,6 +153,9 @@ RcpHost::RcpHost(const char
+@@ -154,6 +154,9 @@ RcpHost::RcpHost(const char
          mConfig.mCoprocessorUrls.mUrls[mConfig.mCoprocessorUrls.mNum++] = url;
      }
      mConfig.mSpeedUpFactor = 1;
