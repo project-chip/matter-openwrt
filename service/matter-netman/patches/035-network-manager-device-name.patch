@@ -1,0 +1,27 @@
+From ca3c70dea5d21c055cc28f89670f74b1e453bafa Mon Sep 17 00:00:00 2001
+From: Christian Glombek <c.glombek@cosa.systems>
+Date: Sat, 5 Dec 2026 08:36:02 +0100
+Subject: [PATCH] [network-manager] advertise the device name and type while
+ commissionable
+
+The commissionable DNS-SD advertisement carried neither, so commissioners
+offered a generic "Matter Accessory" placeholder when pairing.
+
+Assisted-by: LLM
+---
+ .../network-manager-app/linux/include/CHIPProjectAppConfig.h  | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+--- a/examples/network-manager-app/linux/include/CHIPProjectAppConfig.h
++++ b/examples/network-manager-app/linux/include/CHIPProjectAppConfig.h
+@@ -20,6 +20,10 @@
+ 
+ #define CHIP_DEVICE_CONFIG_DEVICE_TYPE 144 // 0x0090 Network Infrastructure Manager
+ #define CHIP_DEVICE_CONFIG_DEVICE_NAME "Network Infrastructure Manager"
++// Advertise the device name and type while commissionable; without
++// them, commissioners fall back to a generic accessory placeholder.
++#define CHIP_DEVICE_CONFIG_ENABLE_COMMISSIONABLE_DEVICE_NAME 1
++#define CHIP_DEVICE_CONFIG_ENABLE_COMMISSIONABLE_DEVICE_TYPE 1
+ #define CHIP_DEVICE_CONFIG_DEVICE_PRODUCT_ID 0x8013
+ 
+ // Sufficient space for ArlReviewEvent of several fabrics.
