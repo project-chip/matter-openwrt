@@ -1,0 +1,299 @@
+From 2c74030b7bda0913f6d95c07c0bf35462622e0d1 Mon Sep 17 00:00:00 2001
+From: Christian Glombek <c.glombek@cosa.systems>
+Date: Sat, 1 Aug 2026 04:00:27 +0200
+Subject: [PATCH] [network-manager] report the identity and Thread state the
+ router has
+
+Three things the node stated without knowing them.
+
+ProductName came from a compile time default, which reads as an empty string
+in a build that does not set one. Serve it the way the vendor name is already
+served: from the distribution name in /etc/os-release, with --product-name to
+override. The board the firmware runs on stays separate, as the hardware
+version.
+
+BorderRouterName was the literal "OpenThread BorderRouter" on every unit,
+which makes a mesh with more than one border router unreadable. Use the host
+name, which is what the administrator chose and what otbr already advertises
+this router as over mDNS.
+
+InterfaceEnabled reported "a dataset is configured", which stays true after
+threadstop. otbr reports the disabled role for a stopped interface, so track
+that instead.
+
+When otbr-agent goes away, its border agent id is dropped along with the
+datasets and the interface state, rather than kept for a border router that
+nothing is serving any more.
+
+ThreadVersion stays 5: the driver has to answer it before otbr may be up, and
+the cluster reads it only once.
+
+CHIP_ETHERNET_INTERFACE is now overwritten rather than defaulted: the
+diagnostics this node reports are taken from the primary interface, and an
+interface inherited from the environment made the platform describe a
+different one.
+
+Assisted-by: LLM
+Signed-off-by: Christian Glombek <c.glombek@cosa.systems>
+---
+ .../linux/NimInstanceInfo.cpp                 |  9 +++-
+ .../linux/NimInstanceInfo.h                   |  4 ++
+ .../linux/ThreadBROpenThreadUbus.cpp          | 46 ++++++++++++++++---
+ .../linux/ThreadBROpenThreadUbus.h            |  6 +++
+ examples/network-manager-app/linux/main.cpp   | 17 +++++--
+ 5 files changed, 71 insertions(+), 11 deletions(-)
+
+--- a/examples/network-manager-app/linux/NimInstanceInfo.cpp
++++ b/examples/network-manager-app/linux/NimInstanceInfo.cpp
+@@ -75,6 +75,13 @@ void NimInstanceInfoProvider::Init()
+     {
+         mVendorName = OsReleaseField("OPENWRT_DEVICE_MANUFACTURER");
+     }
++    // The product this daemon is part of is the firmware distribution, which
++    // is what a controller can meaningfully name: "OpenWrt", "TurrisOS". The
++    // board it runs on is reported separately as the hardware version.
++    if (mProductName.empty())
++    {
++        mProductName = OsReleaseField("NAME");
++    }
+     mProductUrl = OsReleaseField("OPENWRT_DEVICE_MANUFACTURER_URL");
+ 
+     // The device the firmware runs on, with its revision when the firmware
+@@ -138,7 +145,7 @@ CHIP_ERROR NimInstanceInfoProvider::GetV
+ 
+ CHIP_ERROR NimInstanceInfoProvider::GetProductName(char * buf, size_t bufSize)
+ {
+-    return mFallback->GetProductName(buf, bufSize);
++    return CopyOrDelegate(mProductName, buf, bufSize, &DeviceLayer::DeviceInstanceInfoProvider::GetProductName);
+ }
+ 
+ CHIP_ERROR NimInstanceInfoProvider::GetProductId(uint16_t & productId)
+--- a/examples/network-manager-app/linux/NimInstanceInfo.h
++++ b/examples/network-manager-app/linux/NimInstanceInfo.h
+@@ -40,6 +40,9 @@ public:
+     // Overrides the firmware's manufacturer string (uci option).
+     void SetVendorName(const char * name) { mVendorName = name; }
+ 
++    // Overrides the firmware's distribution name (uci option).
++    void SetProductName(const char * name) { mProductName = name; }
++
+     CHIP_ERROR GetVendorName(char * buf, size_t bufSize) override;
+     CHIP_ERROR GetVendorId(uint16_t & vendorId) override;
+     CHIP_ERROR GetProductName(char * buf, size_t bufSize) override;
+@@ -59,6 +62,7 @@ private:
+ 
+     DeviceLayer::DeviceInstanceInfoProvider * mFallback = nullptr;
+     std::string mVendorName;
++    std::string mProductName;
+     std::string mProductUrl;
+     std::string mHardware;
+ };
+--- a/examples/network-manager-app/linux/ThreadBROpenThreadUbus.cpp
++++ b/examples/network-manager-app/linux/ThreadBROpenThreadUbus.cpp
+@@ -28,6 +28,7 @@
+ 
+ #include <cstring>
+ #include <memory>
++#include <unistd.h>
+ #include <utility>
+ 
+ using namespace chip::ubus;
+@@ -132,12 +133,12 @@ void OpenThreadUbusBorderRouterDriver::I
+ void OpenThreadUbusBorderRouterDriver::OnStartup(Listener & listener)
+ {
+     mListener = &listener;
+-    mListener->OnBorderRouterNameChanged("OpenThread BorderRouter"_span);
++    PushBorderRouterName();
+     if (mBorderAgentIdValid)
+     {
+         mListener->OnBorderAgentIdChanged(BorderAgentId(mBorderAgentId));
+     }
+-    mListener->OnInterfaceEnabledChanged(!mActiveDataset.IsEmpty());
++    mListener->OnInterfaceEnabledChanged(mInterfaceEnabled);
+ }
+ 
+ void OpenThreadUbusBorderRouterDriver::OnShutdown(Listener & listener)
+@@ -182,9 +183,9 @@ void OpenThreadUbusBorderRouterDriver::O
+         // once attached: an attach can overrun the controller's interaction timeout.
+         // The active_dataset_changed notification may still be on its way.
+         mActiveDataset = mProvisioningDataset;
++        SetInterfaceEnabled(true);
+         if (mListener != nullptr)
+         {
+-            mListener->OnInterfaceEnabledChanged(true);
+             mListener->OnDatasetChanged(DatasetType::kActive);
+         }
+     }
+@@ -268,9 +269,9 @@ void OpenThreadUbusBorderRouterDriver::O
+     {
+         mActiveDataset.Clear();
+         mPendingDataset.Clear();
++        SetInterfaceEnabled(false);
+         if (mListener != nullptr)
+         {
+-            mListener->OnInterfaceEnabledChanged(false);
+             mListener->OnDatasetChanged(DatasetType::kActive);
+             mListener->OnDatasetChanged(DatasetType::kPending);
+         }
+@@ -301,6 +302,7 @@ void OpenThreadUbusBorderRouterDriver::O
+ 
+ void OpenThreadUbusBorderRouterDriver::OnOtbrResolved()
+ {
++    PushBorderRouterName();
+     RequestStatus();
+     SubmitDeprovision(); // one that waited for otbr
+ }
+@@ -310,11 +312,12 @@ void OpenThreadUbusBorderRouterDriver::O
+     // Nothing read from otbr can be confirmed without it: the datasets are
+     // unknown until it is back, rather than reported as current.
+     const bool wasKnown = std::exchange(mDatasetsKnown, false);
++    mBorderAgentIdValid = false;
+     mActiveDataset.Clear();
+     mPendingDataset.Clear();
++    SetInterfaceEnabled(false);
+     if (mListener != nullptr)
+     {
+-        mListener->OnInterfaceEnabledChanged(false);
+         if (wasKnown)
+         {
+             mListener->OnDatasetChanged(DatasetType::kActive);
+@@ -334,10 +337,16 @@ void OpenThreadUbusBorderRouterDriver::O
+ 
+ void OpenThreadUbusBorderRouterDriver::OnData(blob_attr * msg)
+ {
++    BlobMsgField<const char *, CHIP_CTST("DeviceRole")> deviceRole;
+     BlobMsgField<ByteSpan, CHIP_CTST("BorderAgentId")> borderAgentId;
+     BlobMsgField<ByteSpan, CHIP_CTST("ActiveDataset")> activeDataset;
+     BlobMsgField<ByteSpan, CHIP_CTST("PendingDataset")> pendingDataset;
+-    BlobMsgParse(msg, borderAgentId, activeDataset, pendingDataset);
++    BlobMsgParse(msg, deviceRole, borderAgentId, activeDataset, pendingDataset);
++
++    if (deviceRole.has_value())
++    {
++        SetInterfaceEnabled(strcmp(deviceRole.value(), "disabled") != 0);
++    }
+ 
+     if (borderAgentId.has_value() && borderAgentId->size() == sizeof(mBorderAgentId))
+     {
+@@ -364,7 +373,6 @@ void OpenThreadUbusBorderRouterDriver::O
+     VerifyOrReturn(mListener != nullptr);
+     if (activeTaken)
+     {
+-        mListener->OnInterfaceEnabledChanged(!mActiveDataset.IsEmpty());
+         mListener->OnDatasetChanged(DatasetType::kActive);
+     }
+     if (pendingTaken || becameKnown)
+@@ -373,6 +381,30 @@ void OpenThreadUbusBorderRouterDriver::O
+     }
+ }
+ 
++void OpenThreadUbusBorderRouterDriver::SetInterfaceEnabled(bool enabled)
++{
++    mInterfaceEnabled = enabled;
++    if (mListener != nullptr)
++    {
++        mListener->OnInterfaceEnabledChanged(enabled);
++    }
++}
++
++void OpenThreadUbusBorderRouterDriver::PushBorderRouterName()
++{
++    VerifyOrReturn(mListener != nullptr);
++    // Every unit reporting the same literal makes a mesh with more than one
++    // border router unreadable. The host name is what the administrator chose
++    // and what otbr already advertises this router as over mDNS.
++    char hostName[kBorderRouterNameMaxLength + 1] = {};
++    if (gethostname(hostName, sizeof(hostName) - 1) == 0 && hostName[0] != '\0')
++    {
++        mListener->OnBorderRouterNameChanged(CharSpan::fromCharString(hostName));
++        return;
++    }
++    mListener->OnBorderRouterNameChanged("OpenThread BorderRouter"_span);
++}
++
+ CHIP_ERROR OpenThreadUbusBorderRouterDriver::Invoke(const char * method, ByteSpan dataset, Request *& slot, RequestDone done,
+                                                     ReplyHandler reply)
+ {
+--- a/examples/network-manager-app/linux/ThreadBROpenThreadUbus.h
++++ b/examples/network-manager-app/linux/ThreadBROpenThreadUbus.h
+@@ -74,6 +74,8 @@ private:
+     void OnOtbrResolved();
+     void OnOtbrLost();
+     void OnData(blob_attr * msg);
++    void SetInterfaceEnabled(bool enabled);
++    void PushBorderRouterName();
+ 
+     void RequestStatus();
+     void OnStatusDone(int status, uint16_t otError);
+@@ -89,6 +91,10 @@ private:
+     ActiveDatasetObserver mDatasetObserver = nullptr;
+     void * mDatasetObserverContext         = nullptr;
+ 
++    // Thread runs on the interface unless otbr reports the disabled role,
++    // which threadstop leaves behind with the dataset still configured.
++    bool mInterfaceEnabled = false;
++
+     bool mBorderAgentIdValid = false;
+     uint8_t mBorderAgentId[kBorderAgentIdLength];
+ 
+--- a/examples/network-manager-app/linux/main.cpp
++++ b/examples/network-manager-app/linux/main.cpp
+@@ -58,7 +58,8 @@ constexpr int kOptionPrimaryIface = 0x10
+ constexpr int kOptionVendorName   = 0x1003;
+ constexpr int kOptionDiagIface    = 0x1004;
+ constexpr int kOptionNoEthDiag    = 0x1005;
+-static_assert(kOptionNoEthDiag < NimBackend::kFirstOptionId, "option identifiers collide with the backend's");
++constexpr int kOptionProductName  = 0x1006;
++static_assert(kOptionProductName < NimBackend::kFirstOptionId, "option identifiers collide with the backend's");
+ 
+ bool HandleAppOption(const char * program, ArgParser::OptionSet * options, int identifier, const char * name, const char * value)
+ {
+@@ -73,6 +74,9 @@ bool HandleAppOption(const char * progra
+     case kOptionVendorName:
+         NimInstanceInfoProvider::Instance().SetVendorName(value);
+         return true;
++    case kOptionProductName:
++        NimInstanceInfoProvider::Instance().SetProductName(value);
++        return true;
+     case kOptionDiagIface:
+         NimDiagnosticsProvider::Instance().SetDiagnosticsInterface(value);
+         return true;
+@@ -88,6 +92,7 @@ const ArgParser::OptionDef sCommonOption
+     { "no-thread", ArgParser::kNoArgument, kOptionNoThread },
+     { "primary-interface", ArgParser::kArgumentRequired, kOptionPrimaryIface },
+     { "vendor-name", ArgParser::kArgumentRequired, kOptionVendorName },
++    { "product-name", ArgParser::kArgumentRequired, kOptionProductName },
+     { "diagnostics-interface", ArgParser::kArgumentRequired, kOptionDiagIface },
+     { "no-ethernet-diagnostics", ArgParser::kNoArgument, kOptionNoEthDiag },
+     {},
+@@ -101,6 +106,9 @@ const char sCommonOptionHelp[] = "  --no
+                                  "  --vendor-name <name>\n"
+                                  "       Manufacturer reported in Basic Information, overriding the\n"
+                                  "       one the firmware states in /etc/os-release.\n"
++                                 "  --product-name <name>\n"
++                                 "       Product reported in Basic Information, overriding the\n"
++                                 "       distribution name from /etc/os-release.\n"
+                                  "  --diagnostics-interface <name>\n"
+                                  "       Feed the Ethernet diagnostics from this interface instead of\n"
+                                  "       the primary one.\n"
+@@ -346,7 +354,10 @@ int main(int argc, char * argv[])
+ 
+     // The parser runs inside ChipLinuxAppInit, after which the stack has
+     // already cached its ethernet interface, so the command line is scanned
+-    // for the primary interface ahead of it.
++    // for the primary interface ahead of it. Overwritten rather than
++    // defaulted: the diagnostics this node reports are taken from
++    // gPrimaryInterface, and an interface inherited from the environment
++    // would make the platform describe a different one.
+     for (int i = 1; i + 1 < argc; i++)
+     {
+         if (strcmp(argv[i], "--primary-interface") == 0)
+@@ -356,7 +367,7 @@ int main(int argc, char * argv[])
+     }
+     if (gPrimaryInterface != nullptr)
+     {
+-        setenv("CHIP_ETHERNET_INTERFACE", gPrimaryInterface, 0);
++        setenv("CHIP_ETHERNET_INTERFACE", gPrimaryInterface, 1);
+     }
+ 
+     VerifyOrReturnValue(ChipLinuxAppInit(argc, argv, &sAppOptions) == 0, -1);
