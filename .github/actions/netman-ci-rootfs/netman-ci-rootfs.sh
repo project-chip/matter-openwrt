@@ -28,8 +28,10 @@
 set -euo pipefail
 
 # matter-netman, and what the integration tests and their fixtures use.
-# The rootfs contains these and their dependencies.
-packages="matter-netman-mbedtls base-files ubusd ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uloop"
+# The rootfs contains these and their dependencies. Packages from the SDK need an @local
+# pin (see netman-ci-rootfs.mk). matter-netman-mbedtls needs the SDK's libmbedtls, built
+# with MBEDTLS_CCM_C; without the pin apk installs any newer release package instead.
+packages="matter-netman-mbedtls@local libmbedtls@local base-files ubusd ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uloop"
 
 feed="$(cd "$(dirname "$0")/../../.." && pwd)"
 out="$PWD/netman-ci-rootfs.tar.gz"
