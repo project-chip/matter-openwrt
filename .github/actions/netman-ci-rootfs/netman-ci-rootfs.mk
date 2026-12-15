@@ -22,17 +22,18 @@ include $(INCLUDE_DIR)/version.mk
 include $(INCLUDE_DIR)/feeds.mk
 include $(INCLUDE_DIR)/rootfs.mk
 
-# The local repositories come first, so that apk prefers packages the SDK rebuilt with a
-# different configuration (e.g. libmbedtls with MBEDTLS_CCM_C) over the release's package
-# of the same version. Everything else comes from the release.
-REPOSITORIES := \
-	$(foreach dir,$(sort $(PACKAGE_SUBDIRS)),$(wildcard $(dir)/packages.adb)) \
+# The SDK's packages are in the local repositories, tagged @local. apk only installs a
+# package from there if PACKAGES pins it (e.g. libmbedtls@local), and otherwise takes the
+# newest version from any untagged repository, i.e. the release.
+LOCAL_REPOSITORIES := $(foreach dir,$(sort $(PACKAGE_SUBDIRS)),$(wildcard $(dir)/packages.adb))
+RELEASE_REPOSITORIES := \
 	$(VERSION_REPO)/targets/$(BOARD)/$(SUBTARGET)/packages/packages.adb \
 	$(VERSION_REPO)/packages/$(ARCH_PACKAGES)/base/packages.adb
 
 rootfs:
 	rm -rf $(ROOTFS)
-	printf '%s\n' $(REPOSITORIES) >$(TMP_DIR)/netman-ci-rootfs.repositories
+	{ printf '@local %s\n' $(LOCAL_REPOSITORIES); printf '%s\n' $(RELEASE_REPOSITORIES); } \
+		>$(TMP_DIR)/netman-ci-rootfs.repositories
 	$(call apk,$(ROOTFS)) add --initdb --no-cache --no-scripts --allow-untrusted \
 		--arch $(ARCH_PACKAGES) --repositories-file $(TMP_DIR)/netman-ci-rootfs.repositories \
 		$(PACKAGES)
