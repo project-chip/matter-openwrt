@@ -40,7 +40,7 @@ This works the same as (and propagates to OT_EXTERNAL_MBEDTLS).
  )
 --- a/src/web/CMakeLists.txt
 +++ b/src/web/CMakeLists.txt
-@@ -50,7 +50,7 @@ target_link_libraries(otbr-web PRIVATE
+@@ -52,7 +52,7 @@ target_link_libraries(otbr-web PRIVATE
      otbr-utils
      openthread-ftd
      openthread-posix
@@ -51,7 +51,7 @@ This works the same as (and propagates to OT_EXTERNAL_MBEDTLS).
  install(
 --- a/tests/gtest/CMakeLists.txt
 +++ b/tests/gtest/CMakeLists.txt
-@@ -48,7 +48,7 @@ add_executable(otbr-gtest-unit
+@@ -49,7 +49,7 @@ add_executable(otbr-gtest-unit
      test_task_runner.cpp
  )
  target_link_libraries(otbr-gtest-unit
@@ -60,7 +60,7 @@ This works the same as (and propagates to OT_EXTERNAL_MBEDTLS).
      otbr-common
      otbr-host
      otbr-utils
-@@ -190,7 +190,7 @@ target_include_directories(otbr-gtest-ho
+@@ -227,7 +227,7 @@ target_include_directories(otbr-gtest-ho
          ${OPENTHREAD_PROJECT_DIRECTORY}/tests/gtest
  )
  target_link_libraries(otbr-gtest-host-api
