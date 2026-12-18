@@ -1,0 +1,644 @@
+From cb018cfc06fa791fe45a027ec7d74de904b4601d Mon Sep 17 00:00:00 2001
+From: Christian Glombek <c.glombek@cosa.systems>
+Date: Sat, 1 Aug 2026 10:30:12 +0200
+Subject: [PATCH] [thread-network-directory] let an application record and
+ retract networks
+
+The cluster owns its storage and exposes none of it, so a border router
+cannot record the network it is on: written behind the cluster's back,
+nothing notifies ThreadNetworks subscribers or moves the data version.
+
+Add AddOrUpdateNetwork and ForgetNetwork, plus accessors for the
+preferred network, on the cluster and its codegen wrapper.
+AddOrUpdateNetwork takes the dataset alone, as AddNetwork does, and
+records it under the Extended PAN ID it names; SetPreferredNetwork takes
+an optional, as GetPreferredNetwork gives one. A recorded dataset is
+held to what AddNetwork requires: the sub-TLVs the spec lists, and an
+Active Timestamp newer than the stored entry's -- Thread orders datasets
+by it, whoever writes them. Re-recording the stored dataset is a no-op,
+so a border router can report its network without tracking what it
+already recorded.
+
+ForgetNetwork keeps PreferredExtendedPanID naming a listed network: a
+preference for the retracted network is cleared with it, and listeners
+hear of both once the network is off the list, so none can select it
+again in between. A storage error after that does not undo the removal;
+a removal that fails puts the preference back without notifying, or
+notifies it cleared when it cannot. Retracting a network that is not
+listed, or setting the preference it already has, changes and notifies
+nothing. The sub-TLV check moves into a helper AddNetwork's handler
+shares. The accessors need the cluster started, since the preference
+lives in its attribute storage.
+
+Assisted-by: LLM
+Signed-off-by: Christian Glombek <c.glombek@cosa.systems>
+---
+ .../CodegenIntegration.h                      |  19 ++
+ .../ThreadNetworkDirectoryCluster.cpp         | 174 +++++++++--
+ .../ThreadNetworkDirectoryCluster.h           |  24 ++
+ .../tests/FakeThreadNetworkDirectoryStorage.h |  17 +-
+ .../TestThreadNetworkDirectoryCluster.cpp     | 291 ++++++++++++++++++
+ 5 files changed, 500 insertions(+), 25 deletions(-)
+
+--- a/src/app/clusters/thread-network-directory-server/CodegenIntegration.h
++++ b/src/app/clusters/thread-network-directory-server/CodegenIntegration.h
+@@ -54,6 +54,25 @@ public:
+ 
+     CHIP_ERROR Init();
+ 
++    // Records a network the application knows of its own accord, e.g. the border router's own.
++    CHIP_ERROR AddOrUpdateNetwork(ByteSpan dataset) { return mCluster.Cluster().AddOrUpdateNetwork(dataset); }
++
++    // Retracts one, clearing PreferredExtendedPanID if it named that network.
++    CHIP_ERROR ForgetNetwork(const ThreadNetworkDirectoryStorage::ExtendedPanId & extendedPanId)
++    {
++        return mCluster.Cluster().ForgetNetwork(extendedPanId);
++    }
++
++    CHIP_ERROR GetPreferredNetwork(std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> & extendedPanId)
++    {
++        return mCluster.Cluster().GetPreferredNetwork(extendedPanId);
++    }
++
++    CHIP_ERROR SetPreferredNetwork(const std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> & extendedPanId)
++    {
++        return mCluster.Cluster().SetPreferredNetwork(extendedPanId);
++    }
++
+ private:
+     DefaultThreadNetworkDirectoryStorage mStorage;
+     RegisteredServerCluster<CodegenThreadNetworkDirectoryCluster> mCluster;
+--- a/src/app/clusters/thread-network-directory-server/ThreadNetworkDirectoryCluster.cpp
++++ b/src/app/clusters/thread-network-directory-server/ThreadNetworkDirectoryCluster.cpp
+@@ -216,33 +216,10 @@ ThreadNetworkDirectoryCluster::HandleAdd
+     OperationalDatasetView dataset;
+     ByteSpan extendedPanIdSpan;
+     uint64_t activeTimestamp;
+-    union
+-    {
+-        uint16_t channel;
+-        uint8_t masterKey[kSizeMasterKey];
+-        uint8_t meshLocalPrefix[kSizeMeshLocalPrefix];
+-        char networkName[kSizeNetworkName + 1];
+-        uint16_t panId;
+-        uint8_t pksc[kSizePSKc];
+-        uint32_t securityPolicy;
+-    } unused;
+-    ByteSpan unusedSpan;
+ 
+-    // "It SHALL contain at least the following sub-TLVs: Active Timestamp, Channel, Channel Mask,
+-    // Extended PAN ID, Network Key, Network Mesh-Local Prefix, Network Name, PAN ID, PKSc, and Security Policy."
+     CHIP_ERROR err;
+     auto status = IMStatus::ConstraintError;
+-    SuccessOrExit(err = dataset.Init(req.operationalDataset));
+-    SuccessOrExit(err = dataset.GetExtendedPanIdAsByteSpan(extendedPanIdSpan));
+-    SuccessOrExit(err = dataset.GetActiveTimestamp(activeTimestamp));
+-    SuccessOrExit(err = dataset.GetChannel(unused.channel));
+-    SuccessOrExit(err = dataset.GetChannelMask(unusedSpan));
+-    SuccessOrExit(err = dataset.GetMasterKey(unused.masterKey));
+-    SuccessOrExit(err = dataset.GetMeshLocalPrefix(unused.meshLocalPrefix));
+-    SuccessOrExit(err = dataset.GetNetworkName(unused.networkName));
+-    SuccessOrExit(err = dataset.GetPanId(unused.panId));
+-    SuccessOrExit(err = dataset.GetPSKc(unused.pksc));
+-    SuccessOrExit(err = dataset.GetSecurityPolicy(unused.securityPolicy));
++    SuccessOrExit(err = ValidateDatasetForDirectory(req.operationalDataset, extendedPanIdSpan, activeTimestamp));
+ 
+     status = IMStatus::Failure;
+ 
+@@ -275,6 +252,155 @@ exit:
+     return (status == IMStatus::Failure && err == CHIP_ERROR_NO_MEMORY) ? IMStatus::ResourceExhausted : status;
+ }
+ 
++ConcreteDataAttributePath ThreadNetworkDirectoryCluster::PreferredExtendedPanIdPath() const
++{
++    return ConcreteDataAttributePath(mPath.mEndpointId, ThreadNetworkDirectory::Id,
++                                     ThreadNetworkDirectory::Attributes::PreferredExtendedPanID::Id);
++}
++
++// "It SHALL contain at least the following sub-TLVs: Active Timestamp, Channel, Channel Mask,
++// Extended PAN ID, Network Key, Network Mesh-Local Prefix, Network Name, PAN ID, PKSc, and Security Policy."
++CHIP_ERROR ThreadNetworkDirectoryCluster::ValidateDatasetForDirectory(ByteSpan dataset, ByteSpan & outExtendedPanId,
++                                                                      uint64_t & outActiveTimestamp)
++{
++    OperationalDatasetView view;
++    union
++    {
++        uint16_t channel;
++        uint8_t masterKey[kSizeMasterKey];
++        uint8_t meshLocalPrefix[kSizeMeshLocalPrefix];
++        char networkName[kSizeNetworkName + 1];
++        uint16_t panId;
++        uint8_t pksc[kSizePSKc];
++        uint32_t securityPolicy;
++    } unused;
++    ByteSpan unusedSpan;
++
++    ReturnErrorOnFailure(view.Init(dataset));
++    ReturnErrorOnFailure(view.GetExtendedPanIdAsByteSpan(outExtendedPanId));
++    ReturnErrorOnFailure(view.GetActiveTimestamp(outActiveTimestamp));
++    ReturnErrorOnFailure(view.GetChannel(unused.channel));
++    ReturnErrorOnFailure(view.GetChannelMask(unusedSpan));
++    ReturnErrorOnFailure(view.GetMasterKey(unused.masterKey));
++    ReturnErrorOnFailure(view.GetMeshLocalPrefix(unused.meshLocalPrefix));
++    ReturnErrorOnFailure(view.GetNetworkName(unused.networkName));
++    ReturnErrorOnFailure(view.GetPanId(unused.panId));
++    ReturnErrorOnFailure(view.GetPSKc(unused.pksc));
++    ReturnErrorOnFailure(view.GetSecurityPolicy(unused.securityPolicy));
++    return CHIP_NO_ERROR;
++}
++
++CHIP_ERROR ThreadNetworkDirectoryCluster::AddOrUpdateNetwork(ByteSpan dataset)
++{
++    // Held to what AddNetwork requires, so ThreadNetworks never lists what the command would reject.
++    ByteSpan extendedPanIdSpan;
++    uint64_t activeTimestamp;
++    ReturnErrorOnFailure(ValidateDatasetForDirectory(dataset, extendedPanIdSpan, activeTimestamp));
++    const ExtendedPanId extendedPanId(extendedPanIdSpan);
++
++    // AddNetwork's increasing Active Timestamp rule applies: an older dataset is not what the mesh
++    // converges on, whoever records it. Re-recording the stored dataset unchanged is a no-op.
++    {
++        uint8_t storedBuffer[kSizeOperationalDataset];
++        MutableByteSpan stored(storedBuffer);
++        CHIP_ERROR err = mStorage.GetNetworkDataset(extendedPanId, stored);
++        if (err != CHIP_ERROR_NOT_FOUND)
++        {
++            ReturnErrorOnFailure(err);
++            VerifyOrReturnValue(!stored.data_equal(dataset), CHIP_NO_ERROR);
++
++            // Only the timestamp is read back, as AddNetwork does: the stored dataset was validated
++            // when recorded, and a re-check could block every later update to the network.
++            OperationalDatasetView storedView;
++            uint64_t storedActiveTimestamp;
++            ReturnErrorOnFailure(storedView.Init(stored));
++            ReturnErrorOnFailure(storedView.GetActiveTimestamp(storedActiveTimestamp));
++            VerifyOrReturnError(activeTimestamp > storedActiveTimestamp, CHIP_ERROR_INCORRECT_STATE);
++        }
++    }
++
++    ReturnErrorOnFailure(mStorage.AddOrUpdateNetwork(extendedPanId, dataset));
++    NotifyAttributeChanged(ThreadNetworks::Id);
++    return CHIP_NO_ERROR;
++}
++
++CHIP_ERROR ThreadNetworkDirectoryCluster::ForgetNetwork(const ThreadNetworkDirectoryStorage::ExtendedPanId & extendedPanId)
++{
++    // "If not null, the value ... SHALL match the ExtendedPanID of a network in the ThreadNetworks
++    // attribute". Cleared before the removal: null is always legal, a preference for a removed
++    // network is not. Listeners are told once the removal is through, so they cannot select the
++    // network again in between.
++    VerifyOrReturnError(mStorage.ContainsNetwork(extendedPanId), CHIP_NO_ERROR);
++
++    std::optional<ExtendedPanId> preferred;
++    ReturnErrorOnFailure(GetPreferredNetwork(preferred));
++    const bool clearedPreference = preferred.has_value() && preferred.value() == extendedPanId;
++    if (clearedPreference)
++    {
++        ReturnErrorOnFailure(StorePreferredNetwork(std::nullopt));
++    }
++
++    CHIP_ERROR err = mStorage.RemoveNetwork(extendedPanId);
++    if (err != CHIP_NO_ERROR)
++    {
++        if (mStorage.ContainsNetwork(extendedPanId))
++        {
++            // Still listed, so its preference is still legal: put it back, and nothing changed. If
++            // that fails, the preference stays null and listeners are told. The removal error wins.
++            if (clearedPreference && StorePreferredNetwork(extendedPanId) != CHIP_NO_ERROR)
++            {
++                NotifyAttributeChanged(ThreadNetworkDirectory::Attributes::PreferredExtendedPanID::Id);
++            }
++            return err;
++        }
++        // Failed after the network left the list, as the default storage does when deleting the
++        // dataset fails: the removal stands.
++        ChipLogError(Zcl, "ForgetNetwork: %" CHIP_ERROR_FORMAT, err.Format());
++    }
++
++    if (clearedPreference)
++    {
++        NotifyAttributeChanged(ThreadNetworkDirectory::Attributes::PreferredExtendedPanID::Id);
++    }
++    NotifyAttributeChanged(ThreadNetworks::Id);
++    return CHIP_NO_ERROR;
++}
++
++CHIP_ERROR
++ThreadNetworkDirectoryCluster::GetPreferredNetwork(std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> & extendedPanId)
++{
++    // The preference lives in the attribute storage the cluster is started with.
++    VerifyOrReturnError(mContext != nullptr, CHIP_ERROR_INCORRECT_STATE);
++    return ReadExtendedPanId(PreferredExtendedPanIdPath(), extendedPanId);
++}
++
++CHIP_ERROR
++ThreadNetworkDirectoryCluster::SetPreferredNetwork(
++    const std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> & extendedPanId)
++{
++    VerifyOrReturnError(mContext != nullptr, CHIP_ERROR_INCORRECT_STATE);
++    // Same constraint as the attribute write: the network must be listed.
++    VerifyOrReturnError(!extendedPanId.has_value() || mStorage.ContainsNetwork(*extendedPanId), CHIP_ERROR_INVALID_ARGUMENT);
++
++    // Unchanged: no write, no notification. A stored value that cannot be read is written over.
++    std::optional<ExtendedPanId> current;
++    if (GetPreferredNetwork(current) == CHIP_NO_ERROR && current == extendedPanId)
++    {
++        return CHIP_NO_ERROR;
++    }
++
++    ReturnErrorOnFailure(StorePreferredNetwork(extendedPanId));
++    NotifyAttributeChanged(ThreadNetworkDirectory::Attributes::PreferredExtendedPanID::Id);
++    return CHIP_NO_ERROR;
++}
++
++CHIP_ERROR ThreadNetworkDirectoryCluster::StorePreferredNetwork(const std::optional<ExtendedPanId> & extendedPanId)
++{
++    VerifyOrReturnError(mContext != nullptr, CHIP_ERROR_INCORRECT_STATE);
++    const ByteSpan value = extendedPanId.has_value() ? ByteSpan(extendedPanId->bytes) : ByteSpan();
++    return mContext->attributeStorage.WriteValue(PreferredExtendedPanIdPath(), value);
++}
++
+ DataModel::ActionReturnStatus ThreadNetworkDirectoryCluster::HandleRemoveNetworkRequest(
+     const ThreadNetworkDirectory::Commands::RemoveNetwork::DecodableType & req)
+ {
+--- a/src/app/clusters/thread-network-directory-server/ThreadNetworkDirectoryCluster.h
++++ b/src/app/clusters/thread-network-directory-server/ThreadNetworkDirectoryCluster.h
+@@ -44,10 +44,34 @@ public:
+                                 ReadOnlyBufferBuilder<DataModel::AcceptedCommandEntry> & builder) override;
+     CHIP_ERROR GeneratedCommands(const ConcreteClusterPath & path, ReadOnlyBufferBuilder<CommandId> & builder) override;
+ 
++    // Application-facing accessors: a border router records and retracts the network it is on
++    // through the cluster, so subscribers are notified and the data version moves. Each keeps
++    // the cluster's invariants on its own.
++
++    // Records a network under the Extended PAN ID its dataset names, replacing any entry with that
++    // ID. The dataset needs the sub-TLVs AddNetwork requires and a newer Active Timestamp than the
++    // stored entry; recording the stored dataset again is a no-op.
++    CHIP_ERROR AddOrUpdateNetwork(ByteSpan dataset);
++
++    // Retracts a network. A preference naming it is cleared with it; SetPreferredNetwork moves it
++    // elsewhere if wanted. Succeeds once the network is off the list, at once if it is not listed.
++    CHIP_ERROR ForgetNetwork(const ThreadNetworkDirectoryStorage::ExtendedPanId & extendedPanId);
++
++    // Reads PreferredExtendedPanID; empty when null.
++    CHIP_ERROR GetPreferredNetwork(std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> & extendedPanId);
++
++    // Points PreferredExtendedPanID at a listed network, or clears it when given std::nullopt.
++    CHIP_ERROR SetPreferredNetwork(const std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> & extendedPanId);
++
+ private:
+     using ExtendedPanId = ThreadNetworkDirectoryStorage::ExtendedPanId;
+ 
+     // Attribute handling helpers
++    ConcreteDataAttributePath PreferredExtendedPanIdPath() const;
++    // Writes PreferredExtendedPanID without notifying.
++    CHIP_ERROR StorePreferredNetwork(const std::optional<ExtendedPanId> & extendedPanId);
++    // The sub-TLVs the specification requires of a directory entry.
++    static CHIP_ERROR ValidateDatasetForDirectory(ByteSpan dataset, ByteSpan & outExtendedPanId, uint64_t & outActiveTimestamp);
+     CHIP_ERROR ReadExtendedPanId(const ConcreteDataAttributePath & aPath, std::optional<ExtendedPanId> & outExPanId);
+     CHIP_ERROR ReadPreferredExtendedPanId(const ConcreteDataAttributePath & aPath, AttributeValueEncoder & aEncoder);
+     CHIP_ERROR ReadThreadNetworks(const ConcreteDataAttributePath & aPath, AttributeValueEncoder & aEncoder);
+--- a/src/app/clusters/thread-network-directory-server/tests/FakeThreadNetworkDirectoryStorage.h
++++ b/src/app/clusters/thread-network-directory-server/tests/FakeThreadNetworkDirectoryStorage.h
+@@ -86,18 +86,33 @@ public:
+ 
+     CHIP_ERROR RemoveNetwork(const ExtendedPanId & exPanId) override
+     {
++        if (mRejectRemove)
++        {
++            return CHIP_ERROR_PERSISTED_STORAGE_FAILED;
++        }
+         for (auto it = mNetworks.begin(); it != mNetworks.end(); ++it)
+         {
+             if (it->panId == exPanId)
+             {
+                 mNetworks.erase(it);
+-                return CHIP_NO_ERROR;
++                return mFailAfterRemove ? CHIP_ERROR_PERSISTED_STORAGE_FAILED : CHIP_NO_ERROR;
+             }
+         }
+         return CHIP_ERROR_NOT_FOUND;
+     }
+ 
++    // Makes RemoveNetwork fail without touching the list, as a storage whose
++    // index write did not commit would.
++    void SetRejectRemove(bool reject) { mRejectRemove = reject; }
++
++    // Makes RemoveNetwork fail after taking the network off the list, as the
++    // default storage does when deleting the dataset fails.
++    void SetFailAfterRemove(bool fail) { mFailAfterRemove = fail; }
++
+ private:
++    bool mRejectRemove    = false;
++    bool mFailAfterRemove = false;
++
+     struct NetworkEntry
+     {
+         ExtendedPanId panId;
+--- a/src/app/clusters/thread-network-directory-server/tests/TestThreadNetworkDirectoryCluster.cpp
++++ b/src/app/clusters/thread-network-directory-server/tests/TestThreadNetworkDirectoryCluster.cpp
+@@ -26,6 +26,7 @@
+ #include <clusters/ThreadNetworkDirectory/Attributes.h>
+ #include <clusters/ThreadNetworkDirectory/Commands.h>
+ #include <clusters/ThreadNetworkDirectory/Metadata.h>
++#include <lib/support/DefaultStorageKeyAllocator.h>
+ #include <lib/support/tests/ExtraPwTestMacros.h>
+ 
+ #include "FakeThreadNetworkDirectoryStorage.h"
+@@ -266,6 +267,296 @@ TEST_F(TestThreadNetworkDirectoryCluster
+ 
+     cluster.Shutdown(ClusterShutdownType::kClusterShutdown);
+ }
++
++// ---------------------------------------------------------------------------
++// TestApplicationMutators: the application-facing accessors. Each keeps the cluster's
++// invariants on its own.
++// ---------------------------------------------------------------------------
++TEST_F(TestThreadNetworkDirectoryCluster, TestApplicationMutators)
++{
++    app::Testing::FakeThreadNetworkDirectoryStorage storage;
++    ThreadNetworkDirectoryCluster cluster(kTestEndpointId, storage);
++    chip::Testing::TestServerClusterContext context;
++    ASSERT_EQ(cluster.Startup(context.Get()), CHIP_NO_ERROR);
++
++    // A dataset missing the required sub-TLVs is refused, as AddNetwork would refuse it.
++    constexpr uint8_t kTruncated[] = { 0x0e, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00 };
++    EXPECT_NE(cluster.AddOrUpdateNetwork(ByteSpan(kTruncated)), CHIP_NO_ERROR);
++
++    // A well-formed one is recorded and ThreadNetworks subscribers are told.
++    EXPECT_EQ(cluster.AddOrUpdateNetwork(ByteSpan(kDataset1)), CHIP_NO_ERROR);
++    EXPECT_TRUE(storage.ContainsNetwork(MakeExPanId1()));
++    {
++        auto & dirty = context.ChangeListener().DirtyList();
++        ASSERT_FALSE(dirty.empty());
++        EXPECT_EQ(dirty.back(), ConcreteAttributePath(kTestEndpointId, ThreadNetworkDirectory::Id, Attributes::ThreadNetworks::Id));
++        dirty.clear();
++    }
++
++    // A newer dataset for the same network replaces the stored one and notifies again.
++    {
++        EXPECT_EQ(cluster.AddOrUpdateNetwork(ByteSpan(kDataset1Updated)), CHIP_NO_ERROR);
++
++        uint8_t readBuffer[ThreadNetworkDirectoryStorage::kMaxThreadDatasetLen];
++        MutableByteSpan readBack(readBuffer);
++        EXPECT_EQ(storage.GetNetworkDataset(MakeExPanId1(), readBack), CHIP_NO_ERROR);
++        EXPECT_TRUE(readBack.data_equal(ByteSpan(kDataset1Updated)));
++
++        auto & dirty = context.ChangeListener().DirtyList();
++        ASSERT_FALSE(dirty.empty());
++        EXPECT_EQ(dirty.back(), ConcreteAttributePath(kTestEndpointId, ThreadNetworkDirectory::Id, Attributes::ThreadNetworks::Id));
++        dirty.clear();
++    }
++
++    // Re-recording the stored dataset is a no-op: nothing changed, so no notification.
++    EXPECT_EQ(cluster.AddOrUpdateNetwork(ByteSpan(kDataset1Updated)), CHIP_NO_ERROR);
++    EXPECT_TRUE(context.ChangeListener().DirtyList().empty());
++
++    // An older Active Timestamp is refused, as AddNetwork refuses it; the stored entry is untouched.
++    EXPECT_EQ(cluster.AddOrUpdateNetwork(ByteSpan(kDataset1)), CHIP_ERROR_INCORRECT_STATE);
++    {
++        uint8_t readBuffer[ThreadNetworkDirectoryStorage::kMaxThreadDatasetLen];
++        MutableByteSpan readBack(readBuffer);
++        EXPECT_EQ(storage.GetNetworkDataset(MakeExPanId1(), readBack), CHIP_NO_ERROR);
++        EXPECT_TRUE(readBack.data_equal(ByteSpan(kDataset1Updated)));
++        EXPECT_TRUE(context.ChangeListener().DirtyList().empty());
++    }
++
++    // A preference must name a network that is in the list.
++    auto exPanId2 = MakeExPanId2();
++    EXPECT_EQ(cluster.SetPreferredNetwork(exPanId2), CHIP_ERROR_INVALID_ARGUMENT);
++    auto exPanId1 = MakeExPanId1();
++    EXPECT_EQ(cluster.SetPreferredNetwork(exPanId1), CHIP_NO_ERROR);
++
++    {
++        std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> preferred;
++        EXPECT_EQ(cluster.GetPreferredNetwork(preferred), CHIP_NO_ERROR);
++        EXPECT_TRUE(preferred == exPanId1);
++    }
++
++    // Retracting the preferred network clears the preference.
++    EXPECT_EQ(cluster.ForgetNetwork(MakeExPanId1()), CHIP_NO_ERROR);
++    EXPECT_FALSE(storage.ContainsNetwork(MakeExPanId1()));
++    {
++        std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> preferred;
++        EXPECT_EQ(cluster.GetPreferredNetwork(preferred), CHIP_NO_ERROR);
++        EXPECT_FALSE(preferred.has_value());
++    }
++
++    // Retracting a network the preference does not name leaves it alone.
++    EXPECT_EQ(cluster.AddOrUpdateNetwork(ByteSpan(kDataset1)), CHIP_NO_ERROR);
++    EXPECT_EQ(cluster.AddOrUpdateNetwork(ByteSpan(kDataset2)), CHIP_NO_ERROR);
++    EXPECT_EQ(cluster.SetPreferredNetwork(exPanId1), CHIP_NO_ERROR);
++    EXPECT_EQ(cluster.ForgetNetwork(MakeExPanId2()), CHIP_NO_ERROR);
++    {
++        std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> preferred;
++        EXPECT_EQ(cluster.GetPreferredNetwork(preferred), CHIP_NO_ERROR);
++        EXPECT_TRUE(preferred == exPanId1);
++    }
++
++    // Clearing the preference explicitly.
++    EXPECT_EQ(cluster.SetPreferredNetwork(std::nullopt), CHIP_NO_ERROR);
++    {
++        std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> preferred;
++        EXPECT_EQ(cluster.GetPreferredNetwork(preferred), CHIP_NO_ERROR);
++        EXPECT_FALSE(preferred.has_value());
++    }
++
++    // A failed removal leaves the network listed, so its preference is restored, and nothing is
++    // notified.
++    EXPECT_EQ(cluster.SetPreferredNetwork(exPanId1), CHIP_NO_ERROR);
++    context.ChangeListener().DirtyList().clear();
++    storage.SetRejectRemove(true);
++    EXPECT_EQ(cluster.ForgetNetwork(MakeExPanId1()), CHIP_ERROR_PERSISTED_STORAGE_FAILED);
++    EXPECT_TRUE(storage.ContainsNetwork(MakeExPanId1()));
++    EXPECT_TRUE(context.ChangeListener().DirtyList().empty());
++    {
++        std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> preferred;
++        EXPECT_EQ(cluster.GetPreferredNetwork(preferred), CHIP_NO_ERROR);
++        EXPECT_TRUE(preferred == exPanId1);
++    }
++    storage.SetRejectRemove(false);
++    EXPECT_EQ(cluster.ForgetNetwork(MakeExPanId1()), CHIP_NO_ERROR);
++    EXPECT_FALSE(storage.ContainsNetwork(MakeExPanId1()));
++    {
++        std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> preferred;
++        EXPECT_EQ(cluster.GetPreferredNetwork(preferred), CHIP_NO_ERROR);
++        EXPECT_FALSE(preferred.has_value());
++    }
++
++    cluster.Shutdown(ClusterShutdownType::kClusterShutdown);
++}
++
++TEST_F(TestThreadNetworkDirectoryCluster, TestForgetNetworkTellsListenersTheOutcome)
++{
++    // Selects the network again whenever the preference turns null.
++    class ReselectingListener : public app::DataModel::AttributeChangeListener
++    {
++    public:
++        ReselectingListener(ThreadNetworkDirectoryCluster & cluster, const ThreadNetworkDirectoryStorage::ExtendedPanId & exPanId) :
++            mCluster(cluster), mExPanId(exPanId)
++        {}
++
++        void OnAttributeChanged(const ConcreteAttributePath & path, app::DataModel::AttributeChangeType type) override
++        {
++            std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> preferred;
++            if (path.mAttributeId == Attributes::PreferredExtendedPanID::Id &&
++                mCluster.GetPreferredNetwork(preferred) == CHIP_NO_ERROR && !preferred.has_value())
++            {
++                mResult = mCluster.SetPreferredNetwork(mExPanId);
++                mTried  = true;
++            }
++        }
++
++        CHIP_ERROR mResult = CHIP_NO_ERROR;
++        bool mTried        = false;
++
++    private:
++        ThreadNetworkDirectoryCluster & mCluster;
++        ThreadNetworkDirectoryStorage::ExtendedPanId mExPanId;
++    };
++
++    app::Testing::FakeThreadNetworkDirectoryStorage storage;
++    ThreadNetworkDirectoryCluster cluster(kTestEndpointId, storage);
++    auto exPanId1 = MakeExPanId1();
++    ReselectingListener reselecting(cluster, exPanId1);
++    chip::Testing::TestServerClusterContext context;
++    ASSERT_EQ(cluster.Startup(context.Get()), CHIP_NO_ERROR);
++    context.AddProviderListener(reselecting);
++
++    // The listener hears of the cleared preference once the network is gone, so selecting it
++    // again is refused.
++    EXPECT_EQ(cluster.AddOrUpdateNetwork(ByteSpan(kDataset1)), CHIP_NO_ERROR);
++    EXPECT_EQ(cluster.SetPreferredNetwork(exPanId1), CHIP_NO_ERROR);
++    EXPECT_EQ(cluster.ForgetNetwork(MakeExPanId1()), CHIP_NO_ERROR);
++    EXPECT_TRUE(reselecting.mTried);
++    EXPECT_EQ(reselecting.mResult, CHIP_ERROR_INVALID_ARGUMENT);
++    EXPECT_FALSE(storage.ContainsNetwork(MakeExPanId1()));
++    {
++        std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> preferred;
++        EXPECT_EQ(cluster.GetPreferredNetwork(preferred), CHIP_NO_ERROR);
++        EXPECT_FALSE(preferred.has_value());
++    }
++
++    cluster.Shutdown(ClusterShutdownType::kClusterShutdown);
++}
++
++TEST_F(TestThreadNetworkDirectoryCluster, TestForgetNetworkStandsWhenStorageFailsAfterRemoving)
++{
++    app::Testing::FakeThreadNetworkDirectoryStorage storage;
++    ThreadNetworkDirectoryCluster cluster(kTestEndpointId, storage);
++    chip::Testing::TestServerClusterContext context;
++    ASSERT_EQ(cluster.Startup(context.Get()), CHIP_NO_ERROR);
++
++    auto exPanId1 = MakeExPanId1();
++    EXPECT_EQ(cluster.AddOrUpdateNetwork(ByteSpan(kDataset1)), CHIP_NO_ERROR);
++    EXPECT_EQ(cluster.SetPreferredNetwork(exPanId1), CHIP_NO_ERROR);
++    context.ChangeListener().DirtyList().clear();
++
++    // Off the list despite the error: the removal is reported as done and notified.
++    storage.SetFailAfterRemove(true);
++    EXPECT_EQ(cluster.ForgetNetwork(MakeExPanId1()), CHIP_NO_ERROR);
++    EXPECT_FALSE(storage.ContainsNetwork(MakeExPanId1()));
++    {
++        std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> preferred;
++        EXPECT_EQ(cluster.GetPreferredNetwork(preferred), CHIP_NO_ERROR);
++        EXPECT_FALSE(preferred.has_value());
++    }
++    const std::vector<ConcreteAttributePath> expected = {
++        ConcreteAttributePath(kTestEndpointId, ThreadNetworkDirectory::Id, Attributes::PreferredExtendedPanID::Id),
++        ConcreteAttributePath(kTestEndpointId, ThreadNetworkDirectory::Id, Attributes::ThreadNetworks::Id),
++    };
++    EXPECT_EQ(context.ChangeListener().DirtyList(), expected);
++
++    cluster.Shutdown(ClusterShutdownType::kClusterShutdown);
++}
++
++TEST_F(TestThreadNetworkDirectoryCluster, TestForgetNetworkNotifiesAPreferenceItCannotPutBack)
++{
++    app::Testing::FakeThreadNetworkDirectoryStorage storage;
++    ThreadNetworkDirectoryCluster cluster(kTestEndpointId, storage);
++    chip::Testing::TestServerClusterContext context;
++    ASSERT_EQ(cluster.Startup(context.Get()), CHIP_NO_ERROR);
++
++    auto exPanId1 = MakeExPanId1();
++    EXPECT_EQ(cluster.AddOrUpdateNetwork(ByteSpan(kDataset1)), CHIP_NO_ERROR);
++    EXPECT_EQ(cluster.SetPreferredNetwork(exPanId1), CHIP_NO_ERROR);
++    context.ChangeListener().DirtyList().clear();
++
++    // The removal fails, and so does putting the preference back after clearing it.
++    const std::string preferredKey = DefaultStorageKeyAllocator::AttributeValue(kTestEndpointId, ThreadNetworkDirectory::Id,
++                                                                                Attributes::PreferredExtendedPanID::Id)
++                                         .KeyName();
++    context.StorageDelegate().AddPoisonKey(preferredKey, -1, 0b1);
++    storage.SetRejectRemove(true);
++    EXPECT_EQ(cluster.ForgetNetwork(MakeExPanId1()), CHIP_ERROR_PERSISTED_STORAGE_FAILED);
++    context.StorageDelegate().ClearPoisonKeys();
++
++    EXPECT_TRUE(storage.ContainsNetwork(MakeExPanId1()));
++    {
++        std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> preferred;
++        EXPECT_EQ(cluster.GetPreferredNetwork(preferred), CHIP_NO_ERROR);
++        EXPECT_FALSE(preferred.has_value());
++    }
++    const std::vector<ConcreteAttributePath> expected = {
++        ConcreteAttributePath(kTestEndpointId, ThreadNetworkDirectory::Id, Attributes::PreferredExtendedPanID::Id),
++    };
++    EXPECT_EQ(context.ChangeListener().DirtyList(), expected);
++
++    cluster.Shutdown(ClusterShutdownType::kClusterShutdown);
++}
++
++TEST_F(TestThreadNetworkDirectoryCluster, TestOnlyChangesNotify)
++{
++    app::Testing::FakeThreadNetworkDirectoryStorage storage;
++    ThreadNetworkDirectoryCluster cluster(kTestEndpointId, storage);
++    chip::Testing::TestServerClusterContext context;
++    ASSERT_EQ(cluster.Startup(context.Get()), CHIP_NO_ERROR);
++
++    auto exPanId1 = MakeExPanId1();
++    EXPECT_EQ(cluster.AddOrUpdateNetwork(ByteSpan(kDataset1)), CHIP_NO_ERROR);
++    context.ChangeListener().DirtyList().clear();
++
++    // Clearing a null preference.
++    EXPECT_EQ(cluster.SetPreferredNetwork(std::nullopt), CHIP_NO_ERROR);
++    EXPECT_TRUE(context.ChangeListener().DirtyList().empty());
++
++    // Selecting the preferred network again, without writing it: writes to its key would fail.
++    EXPECT_EQ(cluster.SetPreferredNetwork(exPanId1), CHIP_NO_ERROR);
++    context.ChangeListener().DirtyList().clear();
++    const std::string preferredKey = DefaultStorageKeyAllocator::AttributeValue(kTestEndpointId, ThreadNetworkDirectory::Id,
++                                                                                Attributes::PreferredExtendedPanID::Id)
++                                         .KeyName();
++    context.StorageDelegate().AddPoisonKey(preferredKey, -1, 0);
++    EXPECT_EQ(cluster.SetPreferredNetwork(exPanId1), CHIP_NO_ERROR);
++    context.StorageDelegate().ClearPoisonKeys();
++    EXPECT_TRUE(context.ChangeListener().DirtyList().empty());
++
++    // Forgetting a network that is not listed leaves the preference alone.
++    EXPECT_EQ(cluster.ForgetNetwork(MakeExPanId2()), CHIP_NO_ERROR);
++    EXPECT_TRUE(context.ChangeListener().DirtyList().empty());
++    {
++        std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> preferred;
++        EXPECT_EQ(cluster.GetPreferredNetwork(preferred), CHIP_NO_ERROR);
++        EXPECT_TRUE(preferred == exPanId1);
++    }
++
++    // A stored preference that cannot be read is written over.
++    context.StorageDelegate().AddPoisonKey(preferredKey, 0, -1);
++    EXPECT_EQ(cluster.SetPreferredNetwork(std::nullopt), CHIP_NO_ERROR);
++    context.StorageDelegate().ClearPoisonKeys();
++    {
++        std::optional<ThreadNetworkDirectoryStorage::ExtendedPanId> preferred;
++        EXPECT_EQ(cluster.GetPreferredNetwork(preferred), CHIP_NO_ERROR);
++        EXPECT_FALSE(preferred.has_value());
++    }
++    const std::vector<ConcreteAttributePath> expected = {
++        ConcreteAttributePath(kTestEndpointId, ThreadNetworkDirectory::Id, Attributes::PreferredExtendedPanID::Id),
++    };
++    EXPECT_EQ(context.ChangeListener().DirtyList(), expected);
++
++    cluster.Shutdown(ClusterShutdownType::kClusterShutdown);
++}
+ 
+ // ---------------------------------------------------------------------------
+ // TestThreadNetworksList: list is initially empty; after directly adding

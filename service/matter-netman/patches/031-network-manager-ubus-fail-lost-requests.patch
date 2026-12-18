@@ -1,0 +1,40 @@
+From 93abf7742672d6de7531cd37adb780d24159ed2b Mon Sep 17 00:00:00 2001
+From: Christian Glombek <c.glombek@cosa.systems>
+Date: Sat, 5 Dec 2026 08:27:38 +0100
+Subject: [PATCH] [network-manager] fail ubus requests in flight when the
+ connection is lost
+
+ubus_shutdown() leaves requests registered without completing them, so an
+asynchronous invocation in flight when ubusd goes away never completes,
+and its owner keeps waiting on it. Fail them with
+UBUS_STATUS_CONNECTION_FAILED before the context is torn down.
+
+Assisted-by: LLM
+---
+ .../network-manager-app/linux/UbusManager.cpp     | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+--- a/examples/network-manager-app/linux/UbusManager.cpp
++++ b/examples/network-manager-app/linux/UbusManager.cpp
+@@ -87,6 +87,21 @@ void UbusManager::Shutdown()
+ void UbusManager::HandleConnectionLost()
+ {
+     ChipLogProgress(DeviceLayer, "Ubus connection lost, reconnection will be attempted periodically");
++
++    // Requests still in flight will never be answered on this connection, and
++    // ubus_shutdown() leaves them registered without completing them. Fail
++    // them so their owners see the outcome and can release what they hold.
++    // Abort first, so the completion cannot re-enter a half-torn list.
++    while (!list_empty(&Context().requests))
++    {
++        ubus_request * req = list_first_entry(&Context().requests, ubus_request, list);
++        ubus_abort_request(&Context(), req);
++        if (req->complete_cb != nullptr)
++        {
++            req->complete_cb(req, UBUS_STATUS_CONNECTION_FAILED);
++        }
++    }
++
+     ubus_shutdown(&Context());
+ 
+     ResetEventHandler();

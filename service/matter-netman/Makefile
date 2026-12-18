@@ -15,7 +15,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=matter-netman
-PKG_RELEASE:=3
+PKG_RELEASE:=1
 PKG_SOURCE_URL:=https://github.com/project-chip/connectedhomeip.git
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_SUBMODULES:=\
@@ -25,9 +25,9 @@ PKG_SOURCE_SUBMODULES:=\
   third_party/nlio/repo
 
 # Hash can be regenerated with make package/matter-netman/check FIXUP=1
-PKG_SOURCE_DATE:=2026-09-08
-PKG_SOURCE_VERSION:=c18068ff2e73e53658b2242d5f2b9f606b652aef
-PKG_MIRROR_HASH:=fc2d38acc794b4af6deb495590f1183392957337c4c23fcd2a095a379c38c5ef
+PKG_SOURCE_DATE:=2026-12-05
+PKG_SOURCE_VERSION:=68b4583b5e84afa777b49d13213d99c8b55d9395
+PKG_MIRROR_HASH:=6dbdd2bb2f840f443e6fcf3b3f7d2371fb6deb7c97c6f56acd0e2bf1d1922ac4
 
 # Use local source dir for development
 # USE_SOURCE_DIR:=$(HOME)/workspace/connectedhomeip
@@ -112,7 +112,10 @@ $(Package/matter-netman/default/description)
 This variant of the package uses the OpenSSL crypto library.
 endef
 
-# General options
+# General options. The last two deliberately reverse what the example's
+# args.gni asks for: access restrictions are backed only by the SDK's
+# demonstration provider, which lifts every restriction on request, and
+# tracing is of no use in a shipped build.
 CONFIGURE_OPTIONS:=\
 	--enable-ubus \
 	--enable-detail-logging \
@@ -147,12 +150,16 @@ include $(INCLUDE_DIR)/version.mk
 OS_VERSION:=$(if $(filter-out SNAPSHOT,$(VERSION_NUMBER)),$(VERSION_NUMBER)-)$(VERSION_CODE)
 # SoftwareVersionString holds at most 64 bytes.
 SOFTWARE_VERSION_STRING:=$(shell printf '%.64s' '$(PKG_VERSION)@$(OS_VERSION)')
+# The identity strings are gn arguments rather than -D in TARGET_CFLAGS: the
+# configure script splits CFLAGS on whitespace, so a define whose value has a
+# space in it does not survive. The serial number stays a define because its
+# gn argument emits nothing for the empty string, which is the value wanted.
+CONFIGURE_OPTIONS+=\
+	--device-config-device-software-version-string="$(SOFTWARE_VERSION_STRING)" \
+	--device-config-device-hardware-version-string="-" \
+	--device-config-device-vendor-name="$(VERSION_DIST)"
 TARGET_CFLAGS+=\
 	-DCHIP_DEVICE_CONFIG_ENABLE_TEST_SETUP_PARAMS=0 \
-	-DCHIP_DEVICE_CONFIG_DEVICE_SOFTWARE_VERSION_STRING=\"$(SOFTWARE_VERSION_STRING)\" \
-	-DCHIP_DEVICE_CONFIG_DEFAULT_DEVICE_HARDWARE_VERSION_STRING=\"-\" \
-	-DCHIP_DEVICE_CONFIG_DEVICE_VENDOR_NAME=\"$(VERSION_DIST)\" \
-	-DCHIP_DEVICE_CONFIG_DEVICE_PRODUCT_NAME=\"\" \
 	-DCHIP_DEVICE_CONFIG_TEST_SERIAL_NUMBER=\"\"
 
 # https://github.com/openwrt/openwrt/issues/13016
@@ -176,11 +183,12 @@ define Build/Compile
 endef
 
 define Package/matter-netman/default/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/usr/share/matter $(1)/etc/init.d $(1)/usr/share/acl.d
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/usr/share/matter $(1)/etc/init.d $(1)/usr/share/acl.d $(1)/etc/config
 	$(INSTALL_BIN) $(OUT_DIR)/matter-network-manager-app $(1)/usr/sbin
 	$(INSTALL_DATA) ./files/bootstrap.sh $(1)/usr/share/matter/
 	$(INSTALL_DATA) ./files/matter_acl.json $(1)/usr/share/acl.d
 	$(INSTALL_BIN) ./files/matter.init $(1)/etc/init.d/matter
+	$(INSTALL_CONF) ./files/matter.config $(1)/etc/config/matter
 endef
 
 Package/matter-netman-mbedtls/install=$(Package/matter-netman/default/install)
@@ -188,6 +196,7 @@ Package/matter-netman-openssl/install=$(Package/matter-netman/default/install)
 
 define Package/matter-netman/default/conffiles
 $(CONF_DIR)/
+/etc/config/matter
 endef
 
 Package/matter-netman-mbedtls/conffiles=$(Package/matter-netman/default/conffiles)

@@ -1,0 +1,186 @@
+From 40f33a3023ec45f459ea69f4872ca0b432dde5b5 Mon Sep 17 00:00:00 2001
+From: Christian Glombek <c.glombek@cosa.systems>
+Date: Sat, 5 Dec 2026 08:35:35 +0100
+Subject: [PATCH] [network-manager] set pending datasets over ubus
+
+otbr's set_pending sends MGMT_PENDING_SET and answers once the Leader has
+accepted or rejected the dataset, which is what SetPendingDataset
+completes on. The pending dataset comes from otbr's status and its
+pending_dataset_changed notification, where an empty one means that the
+migration has completed.
+
+Assisted-by: LLM
+---
+ .../linux/ThreadBROpenThreadUbus.cpp          | 46 ++++++++++++++++---
+ .../linux/ThreadBROpenThreadUbus.h            | 14 ++++--
+ 2 files changed, 50 insertions(+), 10 deletions(-)
+
+--- a/examples/network-manager-app/linux/ThreadBROpenThreadUbus.cpp
++++ b/examples/network-manager-app/linux/ThreadBROpenThreadUbus.cpp
+@@ -43,6 +43,7 @@ constexpr uint16_t kOtErrorParse
+ constexpr uint16_t kOtErrorInvalidArgs  = 7;
+ constexpr uint16_t kOtErrorInvalidState = 13;
+ constexpr uint16_t kOtErrorAlready      = 24;
++constexpr uint16_t kOtErrorRejected     = 37;
+ 
+ constexpr auto kDeprovisionRetryDelay = System::Clock::Seconds16(1);
+ 
+@@ -58,6 +59,7 @@ CHIP_ERROR DriverError(int status, uint1
+         return CHIP_NO_ERROR;
+     case kOtErrorParse:
+     case kOtErrorInvalidArgs:
++    case kOtErrorRejected: // by the Leader
+         return CHIP_ERROR_INVALID_ARGUMENT;
+     case kOtErrorInvalidState:
+     case kOtErrorAlready:
+@@ -151,8 +153,9 @@ CHIP_ERROR OpenThreadUbusBorderRouterDri
+         RequestStatus();
+         return CHIP_ERROR_NOT_CONNECTED;
+     }
+-    VerifyOrReturnError(type == DatasetType::kActive && !mActiveDataset.IsEmpty(), CHIP_ERROR_NOT_FOUND);
+-    dataset = mActiveDataset;
++    const Thread::OperationalDataset & source = (type == DatasetType::kPending) ? mPendingDataset : mActiveDataset;
++    VerifyOrReturnError(!source.IsEmpty(), CHIP_ERROR_NOT_FOUND);
++    dataset = source;
+     return CHIP_NO_ERROR;
+ }
+ 
+@@ -206,6 +209,28 @@ CHIP_ERROR OpenThreadUbusBorderRouterDri
+     return CHIP_NO_ERROR;
+ }
+ 
++CHIP_ERROR OpenThreadUbusBorderRouterDriver::SetPendingDataset(Thread::OperationalDatasetView dataset,
++                                                               CompletionCallback::Owned onComplete)
++{
++    VerifyOrReturnError(mDatasetsKnown, CHIP_ERROR_BUSY);
++    CHIP_ERROR err = Invoke("set_pending", dataset.AsByteSpan(), mSetPending, &OpenThreadUbusBorderRouterDriver::OnSetPendingDone);
++    VerifyOrReturnError(err == CHIP_NO_ERROR, CHIP_ERROR_BUSY);
++    Register(mPendingUpdate, onComplete.Take());
++    return CHIP_NO_ERROR;
++}
++
++void OpenThreadUbusBorderRouterDriver::OnSetPendingDone(int status, uint16_t otError)
++{
++    // otbr answers once the Leader has accepted or rejected the dataset. The
++    // pending dataset itself arrives with the pending_dataset_changed notification.
++    CHIP_ERROR err = DriverError(status, otError);
++    if (err != CHIP_NO_ERROR)
++    {
++        ChipLogError(AppServer, "otbr set_pending failed: %s, otError %u", ubus_strerror(status), otError);
++    }
++    Complete(mPendingUpdate, err);
++}
++
+ void OpenThreadUbusBorderRouterDriver::SubmitDeprovision()
+ {
+     VerifyOrReturn(mDeprovisionWanted && mProvision == nullptr && mDeprovision == nullptr && mOtbr.Resolved());
+@@ -242,10 +267,12 @@ void OpenThreadUbusBorderRouterDriver::O
+     if (status == UBUS_STATUS_OK && otError == kOtErrorNone)
+     {
+         mActiveDataset.Clear();
++        mPendingDataset.Clear();
+         if (mListener != nullptr)
+         {
+             mListener->OnInterfaceEnabledChanged(false);
+             mListener->OnDatasetChanged(DatasetType::kActive);
++            mListener->OnDatasetChanged(DatasetType::kPending);
+         }
+     }
+     else
+@@ -284,6 +311,7 @@ void OpenThreadUbusBorderRouterDriver::O
+     // unknown until it is back, rather than reported as current.
+     const bool wasKnown = std::exchange(mDatasetsKnown, false);
+     mActiveDataset.Clear();
++    mPendingDataset.Clear();
+     if (mListener != nullptr)
+     {
+         mListener->OnInterfaceEnabledChanged(false);
+@@ -295,7 +323,7 @@ void OpenThreadUbusBorderRouterDriver::O
+     }
+ 
+     // Requests in flight will not be answered.
+-    for (Request * request : { mStatus, mProvision, mDeprovision })
++    for (Request * request : { mStatus, mProvision, mDeprovision, mSetPending })
+     {
+         if (request != nullptr)
+         {
+@@ -308,7 +336,8 @@ void OpenThreadUbusBorderRouterDriver::O
+ {
+     BlobMsgField<ByteSpan, CHIP_CTST("BorderAgentId")> borderAgentId;
+     BlobMsgField<ByteSpan, CHIP_CTST("ActiveDataset")> activeDataset;
+-    BlobMsgParse(msg, borderAgentId, activeDataset);
++    BlobMsgField<ByteSpan, CHIP_CTST("PendingDataset")> pendingDataset;
++    BlobMsgParse(msg, borderAgentId, activeDataset, pendingDataset);
+ 
+     if (borderAgentId.has_value() && borderAgentId->size() == sizeof(mBorderAgentId))
+     {
+@@ -321,8 +350,11 @@ void OpenThreadUbusBorderRouterDriver::O
+         }
+     }
+ 
+-    const bool activeTaken = activeDataset.has_value() && TakeDataset(mActiveDataset, activeDataset.value());
+-    const bool becameKnown = activeTaken && !std::exchange(mDatasetsKnown, true);
++    // status carries both datasets, a notification one. An empty pending dataset
++    // means that a scheduled migration has completed.
++    const bool activeTaken  = activeDataset.has_value() && TakeDataset(mActiveDataset, activeDataset.value());
++    const bool pendingTaken = pendingDataset.has_value() && TakeDataset(mPendingDataset, pendingDataset.value());
++    const bool becameKnown  = activeTaken && !std::exchange(mDatasetsKnown, true);
+ 
+     VerifyOrReturn(mListener != nullptr);
+     if (activeTaken)
+@@ -330,7 +362,7 @@ void OpenThreadUbusBorderRouterDriver::O
+         mListener->OnInterfaceEnabledChanged(!mActiveDataset.IsEmpty());
+         mListener->OnDatasetChanged(DatasetType::kActive);
+     }
+-    if (becameKnown)
++    if (pendingTaken || becameKnown)
+     {
+         mListener->OnDatasetChanged(DatasetType::kPending);
+     }
+--- a/examples/network-manager-app/linux/ThreadBROpenThreadUbus.h
++++ b/examples/network-manager-app/linux/ThreadBROpenThreadUbus.h
+@@ -44,6 +44,10 @@ public:
+     CHIP_ERROR SetActiveDataset(Thread::OperationalDatasetView dataset, CompletionCallback::Owned onComplete) override;
+     CHIP_ERROR ClearActiveDataset(CompletionCallback::Owned onComplete) override;
+ 
++    // otbr's set_pending sends MGMT_PENDING_SET, so a running network can be migrated.
++    bool SupportsSetPendingDataset() override { return true; }
++    CHIP_ERROR SetPendingDataset(Thread::OperationalDatasetView dataset, CompletionCallback::Owned onComplete) override;
++
+ private:
+     struct Request;
+     using RequestDone  = void (OpenThreadUbusBorderRouterDriver::*)(int status, uint16_t otError);
+@@ -61,6 +65,7 @@ private:
+     void OnProvisionDone(int status, uint16_t otError);
+     void SubmitDeprovision();
+     void OnDeprovisionDone(int status, uint16_t otError);
++    void OnSetPendingDone(int status, uint16_t otError);
+     static void RetryDeprovision(System::Layer * layer, void * self);
+ 
+     ubus::UbusManager & mUbusManager;
+@@ -70,19 +75,22 @@ private:
+     bool mBorderAgentIdValid = false;
+     uint8_t mBorderAgentId[kBorderAgentIdLength];
+ 
+-    // Whether otbr has stated the active dataset since it appeared. Until then
++    // Whether otbr has stated its datasets since it appeared. Until then
+     // GetDataset() fails rather than report a missing dataset.
+     bool mDatasetsKnown = false;
+     Thread::OperationalDataset mActiveDataset;
++    Thread::OperationalDataset mPendingDataset;
+ 
+     // otbr invocations in flight; at most one of each.
+     Request * mStatus      = nullptr;
+     Request * mProvision   = nullptr;
+     Request * mDeprovision = nullptr;
++    Request * mSetPending  = nullptr;
+ 
+     // Completions of the cluster's operations in flight.
+-    Callback::Cancelable * mActivation = nullptr;
+-    Callback::Cancelable * mClear      = nullptr;
++    Callback::Cancelable * mActivation    = nullptr;
++    Callback::Cancelable * mClear         = nullptr;
++    Callback::Cancelable * mPendingUpdate = nullptr;
+ 
+     // The dataset of the provision in flight.
+     Thread::OperationalDataset mProvisioningDataset;
